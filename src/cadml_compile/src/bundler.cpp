@@ -22,9 +22,11 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <initializer_list>
 #include <iomanip>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <variant>
@@ -106,6 +108,33 @@ std::string resolve_import_key(std::string_view raw_path,
         combined.append(raw_path);
     }
     return normalize_key(combined);
+}
+
+// True if the key's file extension is one of `extensions` (lower case,
+// with the dot); the key's own case is ignored.
+bool has_extension(std::string_view key,
+                   std::initializer_list<std::string_view> extensions) {
+    std::string ext = fs::path(key).extension().string();
+    for (char& c : ext) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return std::find(extensions.begin(), extensions.end(), ext) !=
+           extensions.end();
+}
+
+// Whether the bytes are an STL mesh: a binary file is exactly as long as
+// its triangle count says, and a text file lists vertices.
+bool looks_like_stl(std::string_view bytes) {
+    if (bytes.size() >= 84) {
+        std::uint64_t triangles = 0;
+        for (int i = 3; i >= 0; --i) {
+            triangles = triangles << 8 |
+                        static_cast<unsigned char>(bytes[80 + i]);
+        }
+        if (84 + triangles * 50 == bytes.size()) return true;
+    }
+    return bytes.find("facet") != std::string_view::npos &&
+           bytes.find("vertex") != std::string_view::npos;
 }
 
 // Directory part of a normalized key ("" if the key is at the root).
@@ -471,6 +500,15 @@ void resolve_imports_into(Document& host, ImportContext& ctx,
             ctx.push_error(CompileError::Import,
                 "import: `" + imp.path + "` resolves outside the project"
                 " root; imports must stay inside the project tree",
+                imp.source);
+            continue;
+        }
+
+        // SECURITY: parse errors quote the file they are about, so reading
+        // any other kind of file (`.env`, a key) would leak its contents.
+        if (!has_extension(key, { ".cadml", ".fcadml", ".lua" })) {
+            ctx.push_error(CompileError::Import,
+                "import: `" + imp.path + "` is not a .cadml or .lua file",
                 imp.source);
             continue;
         }
@@ -1061,6 +1099,12 @@ void resolve_stl_imports(Document& doc, const P& provider,
             fail("stl: `" + a.src + "` resolves outside the project root");
             continue;
         }
+        // SECURITY: the bytes are embedded in the output, so only a mesh
+        // may be read, never `.env` or a key that happens to be nearby.
+        if (!has_extension(key, { ".stl" })) {
+            fail("stl: `" + a.src + "` is not a .stl file");
+            continue;
+        }
 
         if (const auto it = encoded_by_key.find(key);
             it != encoded_by_key.end()) {
@@ -1077,6 +1121,11 @@ void resolve_stl_imports(Document& doc, const P& provider,
                            std::to_string(cadml::kMaxSourceBytes) +
                            "-byte size limit"
                      : "stl: cannot find referenced file `" + a.src + "`");
+            continue;
+        }
+
+        if (!looks_like_stl(*rr.contents)) {
+            fail("stl: `" + a.src + "` does not contain an STL mesh");
             continue;
         }
 
@@ -1746,6 +1795,22 @@ CompileResult compile_file(const fs::path& entry, const CompileOptions& opts) {
         CompileError e;
         e.category = CompileError::Parse;
         e.message  = "cannot find entry file: " + entry.string();
+        result.errors.push_back(std::move(e));
+        return result;
+    }
+    // A link must not pass another kind of file off as a document: parse
+    // errors quote what they read. A name without an extension
+    // (`/dev/stdin`) promises nothing, so it may lead anywhere.
+    std::error_code link_ec;
+    const auto target = fs::weakly_canonical(entry, link_ec);
+    const bool same_kind = link_ec
+        ? free_of_links(entry.parent_path(), entry.filename())
+        : same_extension(target, entry);
+    if (entry.has_extension() && !same_kind) {
+        CompileError e;
+        e.category = CompileError::Import;
+        e.message  = "entry file `" + entry.string() +
+            "` is a link to another kind of file";
         result.errors.push_back(std::move(e));
         return result;
     }
