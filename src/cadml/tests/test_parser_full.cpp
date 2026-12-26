@@ -291,3 +291,28 @@ TEST(ParserFull, ParseFileMissingPathErrors) {
     auto r = parse_file("definitely-does-not-exist.cadml");
     EXPECT_FALSE(r.ok());
 }
+
+// ─── <sources> ids index a table, so a file must not choose a bad one ─
+
+TEST(ParserFull, SourceIdOutOfRangeIsAnError) {
+    for (const char* id : { "4294967295", "4294967296", "-1", "65536",
+                            "50000000", "", "x", "1x", " 1", "+1" }) {
+        // A valid entry first, so the table already has storage.
+        auto r = parse(std::string("version 0.3\n<sources>"
+                                   "<source id=\"3\" path=\"a\" hash=\"b\"/>"
+                                   "<source id=\"") + id +
+                       "\" path=\"x\" hash=\"y\"/></sources>");
+        ASSERT_FALSE(r.ok()) << "id=\"" << id << "\"";
+        EXPECT_NE(r.errors[0].message.find("<source>: `id`"),
+                  std::string::npos);
+        EXPECT_EQ(r.document.source_files.size(), 4u);
+    }
+}
+
+TEST(ParserFull, HighestSourceIdIsAccepted) {
+    auto r = parse("version 0.3\n<sources>"
+                   "<source id=\"65535\" path=\"x\" hash=\"y\"/></sources>");
+    ASSERT_TRUE(r.ok()) << r.errors[0].message;
+    ASSERT_EQ(r.document.source_files.size(), 65536u);
+    EXPECT_EQ(r.document.source_files[65535].path, "x");
+}

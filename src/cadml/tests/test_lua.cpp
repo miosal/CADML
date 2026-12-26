@@ -276,3 +276,26 @@ return M
     EXPECT_NE(path.find(" L "), std::string::npos);
     EXPECT_NE(path.find("Z"), std::string::npos);
 }
+
+TEST(Lua, ScriptsCannotWriteToTheHostsOutput) {
+    // stdout carries the compiled document or a tool protocol.
+    LuaRuntime lua;
+    ::testing::internal::CaptureStdout();
+    ::testing::internal::CaptureStderr();
+    Document doc;
+    Node script;
+    script.type  = NodeType::Script;
+    script.attrs = ScriptAttrs{ "lua",
+        "print('forged reply')\n"
+        "warn('@on') warn('forged warning')\n"
+        "function f() print('from a call') return 7 end" };
+    doc.nodes.push_back(script);
+    auto errs = lua.load_inline_scripts(doc);
+    const double seven = call_n(lua, "f");
+    const std::string out = ::testing::internal::GetCapturedStdout();
+    const std::string err = ::testing::internal::GetCapturedStderr();
+    EXPECT_TRUE(errs.empty()) << errs[0].message;
+    EXPECT_DOUBLE_EQ(seven, 7);
+    EXPECT_EQ(out, "");
+    EXPECT_EQ(err, "");
+}

@@ -54,6 +54,37 @@ concept SourceProvider = requires(const P& p, std::string_view key) {
     { p.read(key) } -> std::same_as<ReadResult>;
 };
 
+// Whether two paths end in the same file extension, ignoring ASCII case.
+inline bool same_extension(const std::filesystem::path& a,
+                           const std::filesystem::path& b) {
+    auto lower = [](const std::filesystem::path& p) {
+        std::string e = p.extension().string();
+        for (char& c : e) {
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        }
+        return e;
+    };
+    return lower(a) == lower(b);
+}
+
+// Whether every step from `root` down to `root / key` is a plain file or
+// folder. Stands in for resolving the path on drives where the system
+// can't do that (some RAM and network drives on Windows).
+inline bool free_of_links(const std::filesystem::path& root,
+                          const std::filesystem::path& key) {
+    namespace fs = std::filesystem;
+    fs::path at = root;
+    for (const auto& step : key.lexically_normal()) {
+        at /= step;
+        std::error_code ec;
+        const auto type = fs::symlink_status(at, ec).type();
+        if (type != fs::file_type::regular && type != fs::file_type::directory) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // ─── FilesystemProvider (native; backs compile_file/compile_string) ───
 class FilesystemProvider {
 public:
@@ -64,13 +95,20 @@ public:
         namespace fs = std::filesystem;
         std::error_code ec;
         fs::path candidate = fs::weakly_canonical(root_ / std::string(key), ec);
-        if (ec) candidate = (root_ / std::string(key)).lexically_normal();
+        if (ec) {
+            if (!free_of_links(root_, std::string(key))) return {};
+            candidate = (root_ / std::string(key)).lexically_normal();
+        }
 
         // SECURITY: refuse anything that resolves outside the root —
         // defence in depth against `../` escapes and symlink redirection
         // (the resolver also rejects `../`-escaping keys lexically, but
         // weakly_canonical here additionally collapses real symlinks).
         if (!inside(candidate)) return {};
+        // A link must not pass one kind of file off as another: callers
+        // decide by the key's extension what may be read, so `x.cadml`
+        // pointing at `.env` would get past them.
+        if (!same_extension(candidate, fs::path(std::string(key)))) return {};
         if (!fs::is_regular_file(candidate, ec) || ec) return {};
 
         // Cap the read at kMaxSourceBytes BEFORE allocating the buffer

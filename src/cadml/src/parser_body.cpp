@@ -6,12 +6,14 @@
 #include <pugixml.hpp>
 
 #include <algorithm>
+#include <charconv>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <ios>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -350,9 +352,24 @@ NodeAttrs build_param_attrs(const pugi::xml_node& n) {
 
 NodeAttrs build_sources_attrs(const pugi::xml_node&) { return SourcesAttrs{}; }
 
+// Ids index `Document::source_files`, so a file must not be able to pick
+// one that is negative, overflows, or makes the table huge.
+constexpr std::uint32_t kMaxSourceFiles = 65536;
+
+std::optional<std::uint32_t> parse_source_id(const std::string& text) {
+    std::uint32_t id = 0;
+    const char* const end = text.data() + text.size();
+    const auto [ptr, ec] = std::from_chars(text.data(), end, id);
+    if (ec != std::errc{} || ptr != end || id >= kMaxSourceFiles) {
+        return std::nullopt;
+    }
+    return id;
+}
+
 NodeAttrs build_source_attrs(const pugi::xml_node& n) {
     SourceAttrs a;
-    a.id   = (std::uint32_t)std::strtoul(attr(n, "id").c_str(), nullptr, 10);
+    // A bad id becomes NO_FILE here and is reported by parse().
+    a.id   = parse_source_id(attr(n, "id")).value_or(NO_FILE);
     a.path = attr(n, "path");
     a.hash = attr(n, "hash");
     return a;
@@ -863,6 +880,16 @@ ParseResult parse(std::string_view source, SourceFileId file_id) {
             if (result.document.nodes[c].type != NodeType::Source) continue;
             const auto& sa =
                 std::get<SourceAttrs>(result.document.nodes[c].attrs);
+            if (sa.id == NO_FILE) {
+                ParseError e;
+                e.category = ParseError::Schema;
+                e.message  = "<source>: `id` must be a whole number from 0"
+                             " to " + std::to_string(kMaxSourceFiles - 1);
+                e.source   = result.document.nodes[c].source;
+                result.errors.push_back(std::move(e));
+                result.document.nodes[c].dead = true;
+                continue;
+            }
             SourceFile sf;
             sf.id   = sa.id;
             sf.path = sa.path;

@@ -102,6 +102,12 @@ struct LuaRuntime::Impl {
         lua["rawset"]         = sol::lua_nil;
         lua["rawequal"]       = sol::lua_nil;
 
+        // `print` and `warn` write to the host's stdout and stderr, which
+        // carry the compiled document or a tool protocol. They stay
+        // callable, so existing scripts load, but do nothing.
+        lua.set_function("print", [](sol::variadic_args) {});
+        lua.set_function("warn",  [](sol::variadic_args) {});
+
         // `string.dump` returns a function's compiled bytecode. It
         // does not by itself escape the sandbox (since `load` /
         // `loadstring` are already nilled out), but it pairs with any
