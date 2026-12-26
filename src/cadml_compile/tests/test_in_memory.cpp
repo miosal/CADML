@@ -211,7 +211,7 @@ TEST(InMemory, StlFlatOutputRecompilesClean) {
     // values from StlAttrs.src).
     auto r = compile_in_memory(
         files({
-            { "cube.stl", "opaque bytes; resolution just embeds them" },
+            { "cube.stl", "facet vertex 0 0 0; resolution just embeds it" },
             { "main.cadml",
               "version 0.2\n<part><stl src=\"cube.stl\"/></part>" },
         }),
@@ -513,4 +513,55 @@ TEST(InMemory, TextureInSpec02ImportIsVocabularyError) {
     EXPECT_EQ(r.errors[0].category, CompileError::Vocabulary);
     EXPECT_NE(r.errors[0].message.find("since spec version 0.3"),
               std::string::npos);
+}
+
+// ─── Only CADML, Lua and STL files may be read ──────────────────────
+
+TEST(InMemory, FilesThatAreNotStlAreNeverEmbedded) {
+    const std::string secret = "TOKEN=hunter2";
+    for (const std::string name : { ".env", "id_rsa", "notes.stl.txt",
+                                    ".stl", "fake.stl" }) {
+        auto r = compile_in_memory(
+            files({
+                { name, secret },
+                { "main.cadml",
+                  "version 0.3\n<part><stl src=\"" + name + "\"/></part>" },
+            }),
+            "main.cadml");
+        ASSERT_FALSE(r.ok()) << name;
+        EXPECT_EQ(r.errors[0].category, CompileError::Import);
+        EXPECT_EQ(r.errors[0].message.find("hunter2"), std::string::npos);
+        EXPECT_EQ(r.flat_text.find("data="), std::string::npos) << name;
+    }
+}
+
+TEST(InMemory, BinaryStlWithUpperCaseExtensionIsEmbedded) {
+    std::string stl(84 + 50, '\0');
+    stl[80] = 1;
+    auto r = compile_in_memory(
+        files({
+            { "CUBE.STL", stl },
+            { "main.cadml", "version 0.3\n<part><stl src=\"CUBE.STL\"/></part>" },
+        }),
+        "main.cadml");
+    ASSERT_TRUE(r.ok()) << r.errors[0].message;
+    EXPECT_NE(r.flat_text.find("data="), std::string::npos);
+}
+
+TEST(InMemory, ImportOfOtherFilesDoesNotQuoteThem) {
+    for (const std::string name : { ".env", "id_rsa", "secrets.txt" }) {
+        auto r = compile_in_memory(
+            files({
+                { name, "TOKEN=hunter2" },
+                { "main.cadml", "version 0.3\nimport \"" + name +
+                                    "\" as e\n<part name=\"p\"/>" },
+            }),
+            "main.cadml");
+        ASSERT_FALSE(r.ok()) << name;
+        for (const auto& e : r.errors) {
+            EXPECT_EQ(e.message.find("hunter2"), std::string::npos);
+        }
+        EXPECT_NE(r.errors[0].message.find("is not a .cadml or .lua file"),
+                  std::string::npos);
+    }
 }

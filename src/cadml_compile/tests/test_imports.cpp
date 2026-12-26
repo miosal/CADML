@@ -3,6 +3,8 @@
 
 #include <cadml/compile/bundler.hpp>
 
+#include "source_provider.hpp"
+
 #include <gtest/gtest.h>
 
 #include <filesystem>
@@ -304,4 +306,60 @@ TEST(Imports, ImportedFileWithErrorsPropagates) {
 
     auto r = compile_file(p.root / "entry.cadml");
     EXPECT_FALSE(r.ok());
+}
+
+// ─── Links ──────────────────────────────────────────────────────────
+
+TEST(Imports, LinksToOtherKindsOfFilesAreRefused) {
+    TempProject p;
+    p.write(".env", "TOKEN=hunter2\n");
+    p.write("real.cadml",
+        "version 0.3\n<part name=\"a\"><circle r=\"2\"/></part>");
+    std::error_code ec;
+    for (const char* name : { "l.cadml", "l.lua", "l.stl", "l.png" }) {
+        fs::create_symlink(".env", p.root / name, ec);
+        if (ec) GTEST_SKIP() << "links can't be made here: " << ec.message();
+    }
+    fs::create_symlink("real.cadml", p.root / "alias.cadml", ec);
+
+    const std::string part = "<part name=\"p\"><circle r=\"1\"/></part>";
+    for (const std::string& body : {
+             "import \"l.cadml\" as e\n" + part,
+             "import \"l.lua\" as e\n" + part,
+             std::string("<part name=\"p\"><stl src=\"l.stl\"/></part>"),
+             std::string("<part name=\"p\" texture=\"l.png\">"
+                         "<circle r=\"1\"/></part>") }) {
+        p.write("entry.cadml", "version 0.3\n" + body);
+        const auto r = compile_file(p.root / "entry.cadml");
+        EXPECT_FALSE(r.ok()) << body;
+        EXPECT_EQ(r.flat_text.find("hunter2"), std::string::npos);
+        for (const auto& e : r.errors) {
+            EXPECT_EQ(e.message.find("hunter2"), std::string::npos);
+        }
+    }
+
+    const auto linked = compile_file(p.root / "l.cadml");
+    ASSERT_FALSE(linked.ok());
+    EXPECT_EQ(linked.errors[0].message.find("hunter2"), std::string::npos);
+
+    p.write("entry.cadml", "version 0.3\nimport \"alias.cadml\"\n" + part);
+    EXPECT_TRUE(compile_file(p.root / "entry.cadml").ok());
+}
+
+// Used where the system can't resolve a path to its real one.
+TEST(Imports, FreeOfLinksSeesLinksAtEveryStep) {
+    TempProject p;
+    p.write("real.cadml", "version 0.3\n");
+    fs::create_directory(p.root / "sub");
+    p.write("sub/part.cadml", "version 0.3\n");
+    EXPECT_TRUE(free_of_links(p.root, "real.cadml"));
+    EXPECT_TRUE(free_of_links(p.root, "sub/../sub/part.cadml"));
+    EXPECT_FALSE(free_of_links(p.root, "missing.cadml"));
+
+    std::error_code ec;
+    fs::create_symlink("real.cadml", p.root / "link.cadml", ec);
+    if (ec) GTEST_SKIP() << "links can't be made here: " << ec.message();
+    fs::create_directory_symlink("sub", p.root / "dir", ec);
+    EXPECT_FALSE(free_of_links(p.root, "link.cadml"));
+    EXPECT_FALSE(free_of_links(p.root, "dir/part.cadml"));
 }
