@@ -4,28 +4,217 @@
 #include <cadml/engine/flat_evaluator.hpp>
 
 #include "flat_geometry.hpp"
+#include "flat_modifier_tolerances.hpp"
 #include "flat_mesh_cache_internal.hpp"
 #include "flat_stl_import.hpp"
 
 #include <cadml/base64.hpp>
+#include <cadml/constants.hpp>
 #include <cadml/expression.hpp>
 #include <cadml/selector.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <functional>
 #include <map>
+#include <new>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <unordered_set>
 #include <variant>
 #include <vector>
 
+// Keeps a function's locals off the stack of the recursion that calls it.
+#if defined(_MSC_VER)
+#define CADML_NOINLINE __declspec(noinline)
+#else
+#define CADML_NOINLINE __attribute__((noinline))
+#endif
 
 namespace cadml::engine {
 
 namespace {
+
+// Text from the document as it appears in a diagnostic: long text is cut,
+// so that a message stays a line and a repeated one stays small.
+std::string shown(std::string_view text) {
+    if (text.size() <= kMaxQuotedChars) return std::string(text);
+    std::size_t cut = kMaxQuotedChars;
+    // Not in the middle of a UTF-8 character.
+    while (cut > 0 && (static_cast<unsigned char>(text[cut]) & 0xC0) == 0x80) {
+        --cut;
+    }
+    return std::string(text.substr(0, cut)) + "...";
+}
+
+std::string number(double v) {
+    return std::isfinite(v) ? format_double_canonical(v, 6)
+                            : std::string("not a finite number");
+}
+
+// `height="{h}"` (-5): an attribute as written, and its value when that
+// is not what is written.
+std::string attribute(std::string_view name, std::string_view expr,
+                      double value) {
+    std::string text = "`" + std::string(name) + "=\"" + shown(expr) + "\"`";
+    if (parse_double_strict(expr) != std::optional<double>(value)) {
+        text += " (" + number(value) + ")";
+    }
+    return text;
+}
+
+// Division and modulo by zero are errors in every spec version. The text
+// is that of src/cadml/src/expression.cpp.
+bool always_an_error(const std::string& message) {
+    return message.find("division by zero in expression") != std::string::npos ||
+           message.find("modulo by zero in expression") != std::string::npos;
+}
+
+// The version of the file `source` is in: what that file declares decides
+// whether a diagnostic there is an error.
+SpecVersion version_at(const Document& doc, SourceRange source) {
+    for (const auto& file : doc.source_files) {
+        if (file.id == source.file && !file.version.empty()) {
+            return spec_version_from_string(file.version);
+        }
+    }
+    return spec_version_from_string(doc.meta.version);
+}
+
+// The diagnostics of one evaluation, each different one once. The first
+// kMaxDiagnostics are kept and the rest counted, so that a loop over one
+// mistake cannot fill the memory or the screen.
+//
+// The evaluator reports everything as it finds it. What is an error is
+// decided here: division and modulo by zero everywhere, and anything not
+// advisory in a file that declares 0.4 or later.
+class Diagnostics {
+public:
+    explicit Diagnostics(const Document& doc) : doc_(doc) {}
+
+    void push_back(FlatEvalError d) {
+        // The evaluator visits some expressions more than once.
+        std::string key = std::to_string(d.source.file) + ':' +
+            std::to_string(d.source.line) + ':' +
+            std::to_string(d.source.column) + ':' + d.message;
+        bool error = always_an_error(d.message) ||
+            (!d.advisory && !(version_at(doc_, d.source) < kSpecV04));
+        ++reports_;
+        errors_ += error;
+        if (!seen_.insert(std::move(key)).second) return;
+        if (kept_.size() < kMaxDiagnostics) {
+            kept_.push_back(std::move(d));
+            is_error_.push_back(error);
+            return;
+        }
+        // An error must not go uncounted among warnings.
+        if (error && !is_error_.back()) {
+            std::swap(d, kept_.back());
+            is_error_.back() = true;
+            error = false;
+        }
+        ++dropped_;
+        dropped_error_ = dropped_error_ || error;
+        dropped_advisory_ = dropped_advisory_ && d.advisory;
+    }
+
+    // How often something was reported, and how often it was an error. A
+    // repeated report counts: the second copy of a broken def is as broken
+    // as the first.
+    std::size_t reports() const { return reports_; }
+    std::size_t errors() const { return errors_; }
+
+    // Hand the diagnostics over, once, ending with a count of those not
+    // kept.
+    void take(std::vector<FlatEvalError>& errors,
+              std::vector<FlatEvalError>& warnings) {
+        for (std::size_t i = 0; i < kept_.size(); ++i) {
+            (is_error_[i] ? errors : warnings).push_back(std::move(kept_[i]));
+        }
+        if (dropped_ > 0) {
+            (dropped_error_ ? errors : warnings).push_back({
+                "and " + std::to_string(dropped_) +
+                " more like these, not listed", {}, dropped_advisory_ });
+        }
+    }
+
+private:
+    const Document&                 doc_;
+    std::vector<FlatEvalError>      kept_;
+    std::vector<bool>               is_error_;
+    std::unordered_set<std::string> seen_;
+    std::size_t                     reports_ = 0;
+    std::size_t                     errors_ = 0;
+    std::size_t                     dropped_ = 0;
+    bool                            dropped_error_ = false;
+    bool                            dropped_advisory_ = true;
+};
+
+// Thrown where a document asks for more than a limit in constants.hpp
+// allows. evaluate_flat reports it as the error of the evaluation.
+struct LimitExceeded {
+    FlatEvalError error;
+};
+
+[[noreturn]] void over_limit(std::string message, const Node& n) {
+    throw LimitExceeded{ { std::move(message), n.source } };
+}
+
+// The evaluation running on this thread: its options and what it has used
+// of its limits so far. Like the <svg> depth below this is per thread: an
+// evaluation runs on one.
+struct Run {
+    EvalLimits  limits;
+    const std::atomic<bool>* cancel = nullptr;
+    std::size_t triangles = 0;
+    std::size_t operands  = 0;
+    int         depth     = 0;   // elements open above the one being built
+    // The transforms above what is being built, and the most they stretch
+    // any length of it.
+    Mat4        frame     = Mat4::identity();
+    double      scale     = 1;
+};
+thread_local Run g_run;
+
+// Refuse a solid of `triangles` before it is built.
+void check_triangles(std::size_t triangles, const Node& n) {
+    const std::size_t limit = g_run.limits.max_triangles;
+    if (triangles > limit - std::min(g_run.triangles, limit)) {
+        over_limit("this document needs more than " + std::to_string(limit) +
+                   " triangles; lower `segments` or `turns`, or make fewer"
+                   " copies and cuts", n);
+    }
+}
+
+void count_triangles(std::size_t triangles, const Node& n) {
+    check_triangles(triangles, n);
+    g_run.triangles += triangles;
+}
+
+void count_operands(std::size_t operands, const Node& n) {
+    g_run.operands += operands;
+    if (g_run.operands > g_run.limits.max_boolean_operands) {
+        over_limit("this document combines more than " +
+                   std::to_string(g_run.limits.max_boolean_operands) +
+                   " overlapping solids; build fewer copies", n);
+    }
+}
+
+// Coordinates this large overflow in the boolean kernel.
+void check_coordinates(const FlatMesh& mesh, const Node& n) {
+    for (const Vec3& v : mesh.vertices) {
+        if (!(std::abs(v.x) <= kMaxCoordinate &&
+              std::abs(v.y) <= kMaxCoordinate &&
+              std::abs(v.z) <= kMaxCoordinate)) {
+            over_limit("a coordinate of this element is not finite or is"
+                       " beyond " + number(kMaxCoordinate) + "; check its"
+                       " sizes and transforms", n);
+        }
+    }
+}
 
 // True iff `t` is an authoring construct that the bundler should have
 // lowered. Bare instances (no at/port) ARE allowed in flat docs as
@@ -49,7 +238,7 @@ void validate_boundary(const Document& doc,
                         std::vector<FlatEvalError>& errors)
 {
     // Frontmatter fields must be empty in flat docs: the bundler clears
-    // doc.imports after import resolution, and hoist_entry_params moves
+    // doc.imports after import resolution, and hoist_params moves
     // doc.params into <param> children of the export. A non-empty value
     // here means we're seeing an unprocessed (or hand-crafted) input.
     for (const auto& imp : doc.imports) {
@@ -102,37 +291,83 @@ std::uint32_t node_index(const Document& doc, const Node& n) {
     return static_cast<std::uint32_t>(&n - doc.nodes.data());
 }
 
-// Single-place evaluator for a numeric attribute expression. On
-// failure surfaces the underlying expression-error message verbatim
-// (so e.g. a div-by-zero throw reaches the user as "division by
-// zero in expression `a/b`" instead of "could not evaluate ...")
-// and returns 0 so geometry routines can still run with sensible
-// degenerate output. A second pass at the end of evaluation
-// (`promote_fatal_eval_warnings`) scans for fatal-class messages
-// and reclassifies them into FlatEvalResult.errors so the spec's
-// "hard error for division by zero" promise reaches the result.
-double eval_num(ExpressionEvaluator& e,
-                 std::string_view expr,
-                 SourceRange src,
-                 std::vector<FlatEvalError>& warnings,
-                 const char* label)
+// Evaluate a numeric attribute. A failure is reported with the reason
+// the expression evaluator gives (always_an_error looks for division by
+// zero in it).
+std::optional<double> try_eval_num(ExpressionEvaluator& e,
+                                   std::string_view expr,
+                                   SourceRange src,
+                                   Diagnostics& warnings,
+                                   const char* label)
 {
     std::vector<ExpressionError> errs;
     auto v = e.evaluate_number(expr, src, errs);
     if (!v) {
-        std::string msg;
-        if (!errs.empty()) {
-            msg = std::string("could not evaluate ") + label +
-                  " expression `" + std::string(expr) + "`: " +
-                  errs.front().message;
-        } else {
-            msg = std::string("could not evaluate ") + label +
-                  " expression `" + std::string(expr) + "`";
-        }
-        warnings.push_back({ std::move(msg), src });
-        return 0.0;
+        warnings.push_back({
+            std::string("could not evaluate ") + label + " expression `" +
+            shown(expr) + "`" +
+            (errs.empty() ? "" : ": " + errs.front().message), src });
     }
-    return *v;
+    return v;
+}
+
+// As above, with 0 for a failure so that the caller can carry on.
+double eval_num(ExpressionEvaluator& e,
+                 std::string_view expr,
+                 SourceRange src,
+                 Diagnostics& warnings,
+                 const char* label)
+{
+    return try_eval_num(e, expr, src, warnings, label).value_or(0.0);
+}
+
+// A size that must be a number above zero. `label` is `element.attribute`.
+std::optional<double> eval_positive(ExpressionEvaluator& e,
+                                    std::string_view expr,
+                                    const Node& n,
+                                    Diagnostics& warnings,
+                                    const char* label)
+{
+    const auto v = try_eval_num(e, expr, n.source, warnings, label);
+    if (!v || (std::isfinite(*v) && *v > 0)) return v;
+    const std::string_view l(label);
+    const auto dot = l.find('.');
+    warnings.push_back({
+        std::string(l.substr(0, dot)) + ": " +
+        attribute(l.substr(dot + 1), expr, *v) +
+        " must be a number greater than 0", n.source });
+    return std::nullopt;
+}
+
+// An explicit `segments`: a whole number from kSegmentsMin to
+// kSegmentsMax. Empty when there is none or it cannot be used, so that the
+// automatic count applies.
+std::optional<int> eval_segments(ExpressionEvaluator& e,
+                                 std::string_view expr,
+                                 const Node& n,
+                                 Diagnostics& warnings,
+                                 const char* label)
+{
+    if (expr.empty()) return std::nullopt;
+    const auto v = try_eval_num(e, expr, n.source, warnings, label);
+    if (!v) return std::nullopt;
+    const std::string_view l(label);
+    const std::string what = std::string(l.substr(0, l.find('.'))) + ": " +
+                             attribute("segments", expr, *v);
+    if (*v > kSegmentsMax) {
+        over_limit(what + " is above the limit of " +
+                   std::to_string(kSegmentsMax), n);
+    }
+    const bool in_range = *v >= kSegmentsMin;   // false for NaN
+    if (!in_range || *v != std::floor(*v)) {
+        warnings.push_back({
+            what + " must be a whole number from " +
+            std::to_string(kSegmentsMin) + " to " +
+            std::to_string(kSegmentsMax) +
+            (in_range ? "" : "; the automatic count is used"), n.source });
+    }
+    if (!in_range) return std::nullopt;
+    return static_cast<int>(*v);
 }
 
 // Append `b`'s vertices/normals/triangles into `a`, rebasing indices.
@@ -142,6 +377,75 @@ void merge_mesh(FlatMesh& a, const FlatMesh& b) {
     a.normals .insert(a.normals .end(), b.normals .begin(), b.normals .end());
     for (auto idx : b.indices)         a.indices.push_back(idx + base);
     for (auto src : b.triangle_node)   a.triangle_node.push_back(src);
+}
+
+// For each mesh, whether its bounding box touches that of another one.
+// Boxes are visited in order of their left edge, so a long row of separate
+// parts costs little.
+std::vector<bool> boxes_that_meet(const std::vector<FlatMesh>& meshes) {
+    struct Box { Vec3 lo, hi; std::size_t mesh; };
+    std::vector<Box> boxes;
+    boxes.reserve(meshes.size());
+    for (std::size_t i = 0; i < meshes.size(); ++i) {
+        Box b{ meshes[i].vertices.front(), meshes[i].vertices.front(), i };
+        for (const auto& v : meshes[i].vertices) {
+            b.lo = { std::min(b.lo.x, v.x), std::min(b.lo.y, v.y),
+                     std::min(b.lo.z, v.z) };
+            b.hi = { std::max(b.hi.x, v.x), std::max(b.hi.y, v.y),
+                     std::max(b.hi.z, v.z) };
+        }
+        boxes.push_back(b);
+    }
+    std::sort(boxes.begin(), boxes.end(),
+              [](const Box& a, const Box& b) { return a.lo.x < b.lo.x; });
+
+    std::vector<bool> meets(meshes.size(), false);
+    for (std::size_t i = 0; i < boxes.size(); ++i) {
+        const Box& a = boxes[i];
+        for (std::size_t j = i + 1;
+             j < boxes.size() && boxes[j].lo.x <= a.hi.x; ++j) {
+            const Box& b = boxes[j];
+            if (a.lo.y <= b.hi.y && b.lo.y <= a.hi.y &&
+                a.lo.z <= b.hi.z && b.lo.z <= a.hi.z) {
+                meets[a.mesh] = meets[b.mesh] = true;
+            }
+        }
+    }
+    return meets;
+}
+
+// The union of solids. Only those whose boxes meet go through the boolean
+// kernel; the others are simply put side by side. If the kernel fails, all
+// are put side by side and `error` says why.
+detail::BoolResult join_solids(std::vector<FlatMesh> solids,
+                               const Document& doc, const Node& n)
+{
+    detail::BoolResult out;
+    out.ok = true;
+    if (solids.size() == 1) {
+        out.mesh = std::move(solids.front());
+        return out;
+    }
+    std::vector<FlatMesh> overlapping;
+    const std::vector<bool> meets = boxes_that_meet(solids);
+    for (std::size_t i = 0; i < solids.size(); ++i) {
+        if (meets[i]) overlapping.push_back(std::move(solids[i]));
+        else          merge_mesh(out.mesh, solids[i]);
+    }
+    if (overlapping.empty()) return out;
+
+    count_operands(overlapping.size(), n);
+    auto joined = detail::boolean_combine(overlapping, detail::BoolOp::Union,
+                                          node_index(doc, n));
+    if (joined.ok) {
+        count_triangles(joined.mesh.triangle_count(), n);
+        merge_mesh(out.mesh, joined.mesh);
+    } else {
+        for (const auto& solid : overlapping) merge_mesh(out.mesh, solid);
+        out.ok    = false;
+        out.error = std::move(joined.error);
+    }
+    return out;
 }
 
 // Apply Mat4 to every vertex + normal in `m`. Vertices use full
@@ -166,6 +470,42 @@ double mat4_det3(const Mat4& M) {
          - m[4] * (m[1] * m[10] - m[2] * m[9])
          + m[8] * (m[1] * m[6]  - m[2] * m[5]);
 }
+
+// The most that M lengthens any vector: the root of the largest eigenvalue
+// of its 3x3 part times its transpose, which has a closed form.
+double largest_stretch(const Mat4& M) {
+    const Vec3 x{ M.m[0], M.m[4], M.m[8] }, y{ M.m[1], M.m[5], M.m[9] },
+               z{ M.m[2], M.m[6], M.m[10] };
+    const double mean = (x.dot(x) + y.dot(y) + z.dot(z)) / 3;
+    const double a = x.dot(x) - mean, b = y.dot(y) - mean, c = z.dot(z) - mean;
+    const double d = x.dot(y), e = y.dot(z), f = x.dot(z);
+    const double spread = std::sqrt((a * a + b * b + c * c) / 6 +
+                                    (d * d + e * e + f * f) / 3);
+    // The same in every direction, but for rounding.
+    if (!(spread > 1e-12 * mean)) return std::sqrt(mean);
+    const double det = a * (b * c - e * e) - d * (d * c - e * f) +
+                       f * (d * e - b * f);
+    const double turn = std::acos(std::clamp(
+        det / (2 * spread * spread * spread), -1.0, 1.0)) / 3;
+    return std::sqrt(mean + 2 * spread * std::cos(turn));
+}
+
+// Sets the frame that what is built inside a transform M is drawn in.
+class FrameGuard {
+public:
+    explicit FrameGuard(const Mat4& M)
+        : frame_(g_run.frame), scale_(g_run.scale) {
+        g_run.frame = frame_ * M;
+        g_run.scale = largest_stretch(g_run.frame);
+    }
+    ~FrameGuard() { g_run.frame = frame_; g_run.scale = scale_; }
+    FrameGuard(const FrameGuard&) = delete;
+    FrameGuard& operator=(const FrameGuard&) = delete;
+
+private:
+    Mat4   frame_;
+    double scale_;
+};
 
 void apply_transform_to_mesh(FlatMesh& m, const Mat4& M) {
     for (auto& v : m.vertices) v = M.transform_point(v);
@@ -216,7 +556,7 @@ std::string substitute_transform_exprs(
     std::string_view s,
     ExpressionEvaluator& e,
     SourceRange src,
-    std::vector<FlatEvalError>& warnings)
+    Diagnostics& warnings)
 {
     std::string out;
     out.reserve(s.size());
@@ -227,7 +567,7 @@ std::string substitute_transform_exprs(
             if (end == std::string_view::npos) {
                 warnings.push_back({
                     "transform string: unclosed `{` in `" +
-                    std::string(s) + "`", src });
+                    shown(s) + "`", src });
                 out.append(s.substr(pos));
                 break;
             }
@@ -236,7 +576,7 @@ std::string substitute_transform_exprs(
             auto v = e.evaluate_number(expr, src, errs);
             if (!v) {
                 // Surface the underlying expression error verbatim
-                // so promote_fatal_eval_warnings can detect the
+                // so always_an_error can detect the
                 // div/mod-by-zero marker and reclassify to error.
                 std::string detail;
                 if (!errs.empty()) {
@@ -244,7 +584,7 @@ std::string substitute_transform_exprs(
                 }
                 warnings.push_back({
                     "transform string: cannot evaluate `" +
-                    std::string(expr) + "`" + detail, src });
+                    shown(expr) + "`" + detail, src });
                 out.push_back('0');     // fall through; parser will use 0
             } else {
                 out.append(cadml::format_double_canonical(*v, 17));
@@ -259,7 +599,7 @@ std::string substitute_transform_exprs(
 
 Mat4 parse_transform_string(std::string_view s,
                               SourceRange src,
-                              std::vector<FlatEvalError>& warnings)
+                              Diagnostics& warnings)
 {
     auto is_alpha = [](unsigned char c) { return std::isalpha(c) != 0; };
     auto is_space = [](unsigned char c) { return std::isspace(c) != 0; };
@@ -275,7 +615,7 @@ Mat4 parse_transform_string(std::string_view s,
         const std::string name(s.substr(name_start, pos - name_start));
         if (pos >= s.size() || s[pos] != '(') {
             warnings.push_back({
-                "transform string: expected `(` after `" + name + "`", src });
+                "transform string: expected `(` after `" + shown(name) + "`", src });
             break;
         }
         ++pos;
@@ -289,8 +629,8 @@ Mat4 parse_transform_string(std::string_view s,
                 args.push_back(*v);
             } else {
                 warnings.push_back({
-                    "transform string: cannot parse number `" + buf +
-                    "` in `" + name + "(...)`", src });
+                    "transform string: cannot parse number `" + shown(buf) +
+                    "` in `" + shown(name) + "(...)`", src });
                 numeric_failure = true;
             }
             buf.clear();
@@ -304,7 +644,7 @@ Mat4 parse_transform_string(std::string_view s,
         flush_buf();
         if (pos >= s.size()) {
             warnings.push_back({
-                "transform string: missing `)` for `" + name + "(...)`", src });
+                "transform string: missing `)` for `" + shown(name) + "(...)`", src });
             break;
         }
         ++pos;  // consume ')'
@@ -313,26 +653,48 @@ Mat4 parse_transform_string(std::string_view s,
 
         const auto wrong_arity = [&](std::size_t expected) {
             warnings.push_back({
-                "transform string: `" + name + "` expects " +
+                "transform string: `" + shown(name) + "` expects " +
                 std::to_string(expected) + " args, got " +
                 std::to_string(args.size()), src });
+        };
+
+        // A call that would flatten the solid or leave it where it is,
+        // which is never what its author meant.
+        const auto no_effect = [&](const char* why) {
+            std::string call = name + "(";
+            for (std::size_t i = 0; i < args.size(); ++i) {
+                call += (i ? ", " : "") + number(args[i]);
+            }
+            warnings.push_back({
+                "transform string: `" + call + ")` " + why, src });
+        };
+        const auto zero_vector = [&](std::size_t first) {
+            return args[first] == 0 && args[first + 1] == 0 &&
+                   args[first + 2] == 0;
         };
 
         if (name == "translate") {
             if (args.size() == 3) m = m * Mat4::translation(args[0], args[1], args[2]);
             else                  wrong_arity(3);
         } else if (name == "rotate") {
-            if (args.size() == 4) m = m * Mat4::rotation(args[0], args[1], args[2], args[3]);
-            else                  wrong_arity(4);
+            if (args.size() != 4) wrong_arity(4);
+            else if (zero_vector(1)) no_effect("has no axis to turn about; give"
+                                               " one such as `0, 0, 1`");
+            else m = m * Mat4::rotation(args[0], args[1], args[2], args[3]);
         } else if (name == "scale") {
-            if (args.size() == 3) m = m * Mat4::scaling(args[0], args[1], args[2]);
-            else                  wrong_arity(3);
+            if (args.size() != 3) wrong_arity(3);
+            else if (args[0] == 0 || args[1] == 0 || args[2] == 0) {
+                no_effect("flattens the solid; every factor must be other"
+                          " than 0");
+            } else m = m * Mat4::scaling(args[0], args[1], args[2]);
         } else if (name == "mirror") {
-            if (args.size() == 3) m = m * Mat4::mirror(args[0], args[1], args[2]);
-            else                  wrong_arity(3);
+            if (args.size() != 3) wrong_arity(3);
+            else if (zero_vector(0)) no_effect("has no plane to mirror in; give"
+                                               " its normal, such as `1, 0, 0`");
+            else m = m * Mat4::mirror(args[0], args[1], args[2]);
         } else {
             warnings.push_back({
-                "transform string: unknown function `" + name + "`"
+                "transform string: unknown function `" + shown(name) + "`"
                 " (supported: translate, rotate, scale, mirror)", src });
         }
     }
@@ -342,34 +704,31 @@ Mat4 parse_transform_string(std::string_view s,
 // Forward declarations for mutual recursion between the dispatch helpers.
 // `depth` tracks instance nesting and is checked at eval_instance to
 // stop unbounded recursion on self-referential defs.
-std::optional<detail::Polygon2D>
-    eval_2d(const Document& doc, const Node& n,
-             ExpressionEvaluator& e, std::vector<FlatEvalError>& warnings);
+// The outlines of a 2D primitive: one, or one for each sub-path of a
+// <path>. Empty, with the reason reported, when there is no outline.
+using Profile = std::vector<detail::Polygon2D>;
+
+Profile eval_2d(const Document& doc, const Node& n,
+                ExpressionEvaluator& e, Diagnostics& warnings);
+
+std::unordered_map<std::uint32_t, Mat4>
+    accumulated_transforms(const Document& doc, Diagnostics& warnings);
 
 FlatMesh eval_3d(const Document& doc, const Node& n,
                   ExpressionEvaluator& e,
-                  std::vector<FlatEvalError>& warnings,
+                  Diagnostics& warnings,
                   FlatMeshCache* cache,
                   int depth);
 
-// Maximum nested-instance depth before the evaluator bails to stop
-// stack overflow on self-referential defs (`<def name="A"><A/></def>`)
-// or longer cycles. The bundler now rejects such cycles at compile time
-// (compile/bundler.cpp::check_def_cycles), so a well-formed .fcadml
-// from cadmlc never trips this — but the engine keeps the guard as
-// defense in depth for hand-authored or third-party .fcadml that
-// skipped the bundler's cycle check.
-constexpr int kMaxInstanceDepth = 64;
-
 FlatMesh eval_group(const Document& doc, const Node& group_node,
                      ExpressionEvaluator& e,
-                     std::vector<FlatEvalError>& warnings,
+                     Diagnostics& warnings,
                      FlatMeshCache* cache,
                      int depth);
 
 FlatMesh eval_svg(const Document& doc, const Node& svg_node,
                    ExpressionEvaluator& e,
-                   std::vector<FlatEvalError>& warnings,
+                   Diagnostics& warnings,
                    FlatMeshCache* cache,
                    int depth);
 
@@ -386,11 +745,11 @@ bool inside_svg_frame() noexcept;
 std::optional<detail::LoftSection>
     eval_sketch(const Document& doc, const Node& sketch_node,
                  ExpressionEvaluator& e,
-                 std::vector<FlatEvalError>& warnings);
+                 Diagnostics& warnings);
 
 FlatMesh eval_instance(const Document& doc, const Node& inst_node,
                         ExpressionEvaluator& caller_scope,
-                        std::vector<FlatEvalError>& warnings,
+                        Diagnostics& warnings,
                         FlatMeshCache* cache,
                         int depth);
 
@@ -401,7 +760,7 @@ FlatMesh eval_instance(const Document& doc, const Node& inst_node,
 // flat document self-contained). A non-watertight import still returns its
 // best-effort mesh so the user sees the geometry alongside the warning.
 FlatMesh eval_stl(const Document& doc, const Node& n,
-                   std::vector<FlatEvalError>& warnings)
+                   Diagnostics& warnings)
 {
     const auto& a = std::get<StlAttrs>(n.attrs);
     if (a.data.empty()) {
@@ -409,14 +768,15 @@ FlatMesh eval_stl(const Document& doc, const Node& n,
             a.src.empty()
                 ? "stl: no geometry — set `data` (base64 STL) or a `src` path"
                   " the bundler can resolve"
-                : "stl: `src=\"" + a.src + "\"` was not embedded; compile the"
+                : "stl: `src=\"" + shown(a.src) + "\"` was not embedded; compile the"
                   " document so the bundler inlines the file",
             n.source });
         return {};
     }
     if (a.encoding != "base64") {
         warnings.push_back({
-            "stl: unsupported encoding `" + a.encoding + "` (only `base64`)",
+            "stl: unsupported encoding `" + shown(a.encoding) +
+            "` (only `base64`)",
             n.source });
         return {};
     }
@@ -426,14 +786,22 @@ FlatMesh eval_stl(const Document& doc, const Node& n,
         return {};
     }
     auto parsed = detail::parse_stl(*bytes);
+    if (parsed.too_large) over_limit("stl: " + parsed.error, n);
     if (!parsed.ok) {
         warnings.push_back({ "stl: " + parsed.error, n.source });
         return {};
     }
+    check_coordinates(parsed.mesh, n);
     auto welded = detail::weld_mesh(std::move(parsed.mesh),
                                     node_index(doc, n));
+    if (welded.repeated > 0) {
+        warnings.push_back({
+            "stl: " + std::to_string(welded.repeated) + " triangle(s) repeat"
+            " another one and are left out", n.source, /*advisory=*/true });
+    }
     if (!welded.ok) {
-        warnings.push_back({ "stl: " + welded.error, n.source });
+        warnings.push_back({ "stl: " + welded.error, n.source,
+                             /*advisory=*/true });
     }
     return welded.mesh;
 }
@@ -448,11 +816,11 @@ FlatMesh eval_stl(const Document& doc, const Node& n,
 // know are wrong here. 2D primitives are silently skipped because they
 // commonly appear as profile children of a 3D primitive (consumed
 // directly by eval_3d, not by this helper).
-FlatMesh eval_node(const Document& doc, const Node& child,
-                    ExpressionEvaluator& e,
-                    std::vector<FlatEvalError>& warnings,
-                    FlatMeshCache* cache,
-                    int depth)
+FlatMesh eval_node_unchecked(const Document& doc, const Node& child,
+                              ExpressionEvaluator& e,
+                              Diagnostics& warnings,
+                              FlatMeshCache* cache,
+                              int depth)
 {
     switch (child.type) {
         case NodeType::Param:
@@ -490,63 +858,195 @@ FlatMesh eval_node(const Document& doc, const Node& child,
     }
 }
 
-// 2D dispatch: NodeType::Circle / Rect produce profiles. Sketch /
-// Path could be added later. Returns nullopt for unsupported types.
-std::optional<detail::Polygon2D>
-eval_2d(const Document& /*doc*/, const Node& n,
-         ExpressionEvaluator& e, std::vector<FlatEvalError>& warnings)
+[[noreturn]] CADML_NOINLINE void over_depth(const Node& n)
 {
+    over_limit("elements are nested more than " +
+               std::to_string(g_run.limits.max_depth) + " deep, counting"
+               " the elements of every def on the way; flatten the"
+               " design", n);
+}
+
+// Every solid passes through here on the way to its parent, so this is
+// where the limits of an evaluation are kept. An element that reported an
+// error hands on nothing: what it built is not what was asked for, and
+// what is built from it could take any time.
+FlatMesh eval_node(const Document& doc, const Node& child,
+                    ExpressionEvaluator& e,
+                    Diagnostics& warnings,
+                    FlatMeshCache* cache,
+                    int depth)
+{
+    if (g_run.cancel && g_run.cancel->load()) {
+        over_limit("the evaluation was cancelled", child);
+    }
+    if (g_run.depth >= g_run.limits.max_depth) {
+        over_depth(child);
+    }
+    const auto errors_before = warnings.errors();
+    ++g_run.depth;
+    FlatMesh mesh = eval_node_unchecked(doc, child, e, warnings, cache, depth);
+    --g_run.depth;
+    if (warnings.errors() != errors_before) return {};
+    // These hand on the solids inside them; join_solids counts what it makes.
+    if (child.type != NodeType::Group && child.type != NodeType::Svg &&
+        child.type != NodeType::Instance && child.type != NodeType::Union) {
+        count_triangles(mesh.triangle_count(), child);
+    }
+    check_coordinates(mesh, child);
+    return mesh;
+}
+
+// The furthest a curve may be from its facets in a document of 0.4 or
+// later, in the units of the element being built: those of the document,
+// as the transforms above will scale them. Older documents have no single
+// value. The entry file decides for everything it imports, because one
+// mesh cannot have two accuracies.
+std::optional<double> curve_tolerance(const Document& doc) {
+    if (spec_version_from_string(doc.meta.version) < kSpecV04) {
+        return std::nullopt;
+    }
+    return kCurveToleranceMm /
+           (units_to_mm_scale(doc.meta.units).value_or(1.0) * g_run.scale);
+}
+
+bool is_2d(const Node& n) {
+    return n.type == NodeType::Rect || n.type == NodeType::Circle ||
+           n.type == NodeType::Path;
+}
+
+Profile eval_2d(const Document& doc, const Node& n,
+                ExpressionEvaluator& e, Diagnostics& warnings)
+{
+    const auto tolerance = curve_tolerance(doc);
     switch (n.type) {
         case NodeType::Rect: {
             const auto& a = std::get<RectAttrs>(n.attrs);
             const auto x  = eval_num(e, a.x_expr,      n.source, warnings, "rect.x");
             const auto y  = eval_num(e, a.y_expr,      n.source, warnings, "rect.y");
-            const auto w  = eval_num(e, a.width_expr,  n.source, warnings, "rect.width");
-            const auto h  = eval_num(e, a.height_expr, n.source, warnings, "rect.height");
+            const auto w  = eval_positive(e, a.width_expr,  n, warnings, "rect.width");
+            const auto h  = eval_positive(e, a.height_expr, n, warnings, "rect.height");
             // rx defaults to 0 (sharp corners); ry empty -> mirror rx.
-            const auto rx = a.rx_expr.empty() ? 0.0
-                : eval_num(e, a.rx_expr, n.source, warnings, "rect.rx");
-            const auto ry = a.ry_expr.empty() ? 0.0
-                : eval_num(e, a.ry_expr, n.source, warnings, "rect.ry");
-            return detail::tessellate_rect(x, y, w, h, rx, ry);
+            double radius[2] = { 0, 0 };
+            const std::string* exprs[2] = { &a.rx_expr, &a.ry_expr };
+            const char* const names[2] = { "rx", "ry" };
+            const char* const labels[2] = { "rect.rx", "rect.ry" };
+            for (int i = 0; i < 2; ++i) {
+                if (exprs[i]->empty()) continue;
+                radius[i] = eval_num(e, *exprs[i], n.source, warnings, labels[i]);
+                if (!(radius[i] >= 0) || !std::isfinite(radius[i])) {
+                    warnings.push_back({
+                        "rect: " + attribute(names[i], *exprs[i], radius[i]) +
+                        " must be a number of 0 or more; the corners are"
+                        " left sharp", n.source });
+                    radius[i] = 0;
+                }
+            }
+            if (!w || !h) return {};
+            const int corner_segments = !tolerance ? kRectCornerSegments
+                : detail::curve_segments(std::max(radius[0], radius[1]),
+                                         *tolerance) / 4;
+            return { detail::tessellate_rect(x, y, *w, *h, radius[0],
+                                             radius[1], corner_segments) };
         }
         case NodeType::Circle: {
             const auto& a = std::get<CircleAttrs>(n.attrs);
             const auto cx = eval_num(e, a.cx_expr, n.source, warnings, "circle.cx");
             const auto cy = eval_num(e, a.cy_expr, n.source, warnings, "circle.cy");
-            const auto r  = eval_num(e, a.r_expr,  n.source, warnings, "circle.r");
-            int segments = 0;  // 0 = adaptive
-            if (!a.segments_expr.empty()) {
-                segments = static_cast<int>(eval_num(
-                    e, a.segments_expr, n.source, warnings, "circle.segments"));
+            const auto r  = eval_positive(e, a.r_expr, n, warnings, "circle.r");
+            auto segments = eval_segments(e, a.segments_expr, n, warnings,
+                                          "circle.segments");
+            if (!r) return {};
+            if (!segments && tolerance) {
+                segments = detail::curve_segments(*r, *tolerance);
             }
-            return detail::tessellate_circle(cx, cy, r, segments);
+            return { detail::tessellate_circle(cx, cy, *r, segments.value_or(0)) };
         }
         case NodeType::Path: {
-            // Path's `d` is a structured string (SVG-style commands +
-            // numbers) that the engine's expression evaluator can't
-            // see through. Substitute any `{expr}` tokens here — same
-            // pattern as transform strings — before handing the
-            // result to tessellate_path. The bundler's SUBST_FIELD
-            // pass only handles <for>-loop var substitution; this
-            // catches frontmatter params and runtime expressions.
+            // `d` is not one expression: put the value of each `{expr}`
+            // in its place, as for a transform, before reading it.
             const auto& a = std::get<PathAttrs>(n.attrs);
             const auto subbed =
                 substitute_transform_exprs(a.d, e, n.source, warnings);
-            auto poly = detail::tessellate_path(subbed);
-            if (poly.points.size() < 3) {
-                warnings.push_back({
-                    "path: tessellated to fewer than 3 points (need at"
-                    " least M + 2 L for a polygon); supported commands"
-                    " are M / L / Z (and lowercase relatives)",
-                    n.source });
-                return std::nullopt;
+            detail::CurveAccuracy accuracy;
+            if (tolerance) accuracy = { *tolerance, kCurveSubdivDepth, true };
+            accuracy.max_points = g_run.limits.max_profile_points;
+            auto path = detail::tessellate_path(subbed, accuracy);
+            if (path.too_many) {
+                over_limit("path: its outlines need more than " +
+                           std::to_string(accuracy.max_points) + " points;"
+                           " draw smaller curves or fewer of them", n);
             }
-            return poly;
+            // An SVG shape is filled as if each outline were closed.
+            if (path.open && !inside_svg_frame()) {
+                warnings.push_back({
+                    "path: an outline does not end with Z and is closed with"
+                    " a straight line back to its start; end each outline"
+                    " with Z", n.source });
+            }
+            if (!path.error.empty()) {
+                warnings.push_back({ "path: " + shown(path.error) +
+                    "; the path is used up to there", n.source });
+            } else if (path.outlines.empty()) {
+                warnings.push_back({
+                    "path: `d` draws no outline; an outline needs M and at"
+                    " least two more points", n.source });
+            }
+            if (detail::outlines_cross(path.outlines)) {
+                warnings.push_back({
+                    "path: an outline crosses itself or another outline; a"
+                    " profile must not, so split it into shapes and combine"
+                    " them with <union>", n.source });
+            }
+            return std::move(path.outlines);
         }
         default:
-            return std::nullopt;
+            return {};
     }
+}
+
+// The profile of an element that is built from exactly one: its first 2D
+// child. Empty, with the reason reported, when there is none to build from.
+Profile profile_of(const Document& doc, const Node& n, const char* element,
+                   ExpressionEvaluator& e, Diagnostics& warnings)
+{
+    const Node* first = nullptr;
+    int count = 0;
+    for (auto& child : doc.children(node_index(doc, n))) {
+        if (child.dead || !is_2d(child)) continue;
+        if (!first) first = &child;
+        ++count;
+    }
+    if (!first) {
+        warnings.push_back({
+            std::string(element) + ": has no <rect>, <circle> or <path> to"
+            " build from", n.source });
+        return {};
+    }
+    if (count > 1) {
+        warnings.push_back({
+            std::string(element) + ": has " + std::to_string(count) +
+            " profiles and builds only the first; give each its own <" +
+            element + ">, or draw them as sub-paths of one <path>",
+            n.source });
+    }
+    return eval_2d(doc, *first, e, warnings);
+}
+
+// As profile_of, for an element that cannot take holes or islands.
+std::optional<detail::Polygon2D>
+one_outline(const Document& doc, const Node& n, const char* element,
+            ExpressionEvaluator& e, Diagnostics& warnings)
+{
+    Profile profile = profile_of(doc, n, element, e, warnings);
+    if (profile.empty()) return std::nullopt;
+    if (profile.size() > 1) {
+        warnings.push_back({
+            std::string(element) + ": its <path> has " +
+            std::to_string(profile.size()) + " outlines and only the first"
+            " is used; holes and islands are for <extrude> and <revolve>",
+            n.source });
+    }
+    return std::move(profile.front());
 }
 
 // Evaluate a <sketch> wrapper. Returns the 2D-tessellated profile
@@ -567,24 +1067,12 @@ eval_2d(const Document& /*doc*/, const Node& n,
 std::optional<detail::LoftSection>
     eval_sketch(const Document& doc, const Node& sketch_node,
                  ExpressionEvaluator& e,
-                 std::vector<FlatEvalError>& warnings)
+                 Diagnostics& warnings)
 {
     const auto& a = std::get<SketchAttrs>(sketch_node.attrs);
 
-    // Find the 2D-primitive child.
-    std::optional<detail::Polygon2D> profile;
-    for (auto& child : doc.children(node_index(doc, sketch_node))) {
-        if (child.dead) continue;
-        if (auto p = eval_2d(doc, child, e, warnings)) {
-            profile = std::move(p);
-            break;
-        }
-    }
-    if (!profile) {
-        warnings.push_back({
-            "sketch: missing 2D primitive child", sketch_node.source });
-        return std::nullopt;
-    }
+    const auto profile = one_outline(doc, sketch_node, "sketch", e, warnings);
+    if (!profile) return std::nullopt;
 
     // Resolve normal.
     Vec3 normal;
@@ -595,7 +1083,7 @@ std::optional<detail::LoftSection>
             std::string detail;
             if (!errs.empty()) detail = ": " + errs.front().message;
             warnings.push_back({
-                "sketch: invalid `normal=\"" + a.normal_expr + "\"`" +
+                "sketch: invalid `normal=\"" + shown(a.normal_expr) + "\"`" +
                 detail, sketch_node.source });
             return std::nullopt;
         }
@@ -608,7 +1096,7 @@ std::optional<detail::LoftSection>
         normal = { 1, 0, 0 };
     } else {
         warnings.push_back({
-            "sketch: unknown `plane=\"" + a.plane + "\"`; expected "
+            "sketch: unknown `plane=\"" + shown(a.plane) + "\"`; expected "
             "xy / xz / yz", sketch_node.source });
         return std::nullopt;
     }
@@ -658,7 +1146,7 @@ std::optional<detail::LoftSection>
             std::string detail;
             if (!errs.empty()) detail = ": " + errs.front().message;
             warnings.push_back({
-                "sketch: invalid `origin=\"" + a.origin_expr + "\"`" +
+                "sketch: invalid `origin=\"" + shown(a.origin_expr) + "\"`" +
                 detail, sketch_node.source });
             return std::nullopt;
         }
@@ -666,8 +1154,7 @@ std::optional<detail::LoftSection>
 
     // Rotation around the normal (2D rotation in the right/up plane
     // applied to each profile vertex pre-lift). Surface the rich
-    // expression error if it threw — promote_fatal_eval_warnings
-    // keys off the message prefix.
+    // expression error if it threw — always_an_error reads it.
     double rotation_deg = 0;
     if (!a.rotation_expr.empty()) {
         std::vector<ExpressionError> errs;
@@ -675,7 +1162,7 @@ std::optional<detail::LoftSection>
             rotation_deg = *r;
         } else if (!errs.empty()) {
             warnings.push_back({
-                "sketch: invalid `rotation=\"" + a.rotation_expr +
+                "sketch: invalid `rotation=\"" + shown(a.rotation_expr) +
                 "\"`: " + errs.front().message,
                 sketch_node.source });
         }
@@ -685,11 +1172,11 @@ std::optional<detail::LoftSection>
     const double sin_r = std::sin(rotation_deg * kPi / 180.0);
 
     // Canonicalize and lift.
-    detail::ensure_ccw(*profile);
     detail::LoftSection sec;
     sec.profile_2d = *profile;
+    detail::ensure_ccw(sec.profile_2d);
     sec.ring_3d.reserve(profile->points.size());
-    for (const auto& p : profile->points) {
+    for (const auto& p : sec.profile_2d.points) {
         const double rx = p.x * cos_r - p.y * sin_r;
         const double ry = p.x * sin_r + p.y * cos_r;
         sec.ring_3d.push_back({
@@ -701,24 +1188,25 @@ std::optional<detail::LoftSection>
     return sec;
 }
 
-// 3D dispatch. Handles Extrude, Revolve, Sweep, Loft, and the
-// booleans (Union/Difference/Intersect/Hull). Helix and the
-// modifiers (Fillet/Chamfer/Shell) fall through to default and
-// warn — they land in subsequent slices.
-FlatMesh eval_3d(const Document& doc, const Node& n,
-                  ExpressionEvaluator& e,
-                  std::vector<FlatEvalError>& warnings,
-                  FlatMeshCache* cache,
-                  int depth)
+// The solids in a modifier or boolean, joined up without a boolean.
+FlatMesh merged(std::vector<FlatMesh> solids)
 {
-    auto first_2d_child = [&]() -> std::optional<detail::Polygon2D> {
-        for (auto& child : doc.children(node_index(doc, n))) {
-            if (child.dead) continue;
-            if (auto p = eval_2d(doc, child, e, warnings)) return p;
-        }
-        return std::nullopt;
-    };
+    FlatMesh out;
+    for (auto& solid : solids) {
+        if (out.vertices.empty()) out = std::move(solid);
+        else                      merge_mesh(out, solid);
+    }
+    return out;
+}
 
+// Builds one 3D element from `solids`, which are the solids its children
+// made (none for an element that takes outlines). It never evaluates a
+// child itself: see eval_3d.
+CADML_NOINLINE FlatMesh build_3d(const Document& doc, const Node& n,
+                                 ExpressionEvaluator& e,
+                                 Diagnostics& warnings,
+                                 std::vector<FlatMesh> solids)
+{
     // Surface a diagnostic when a profile polygon is wound CW outside
     // an <svg> block. Inside <svg> CW is expected (the y-flip wrapper
     // is exactly the place where SVG y-down polygons land); outside it
@@ -727,22 +1215,66 @@ FlatMesh eval_3d(const Document& doc, const Node& n,
     // winding either way, so this is purely educational, not blocking.
     auto warn_if_cw = [&](const detail::Polygon2D& p, const char* op) {
         if (inside_svg_frame()) return;
-        if (p.points.size() < 3) return;
         if (detail::polygon_signed_area(p) >= 0) return;
         warnings.push_back({
-            std::string(op) + ": profile polygon is wound clockwise. CADML's "
-            "<path>/<rect>/<circle> coordinates are math y-up; an SVG-style "
-            "(y-down) CCW polygon comes out CW in this frame. The engine will "
-            "silently reverse it so the extrude succeeds, but if you pasted "
-            "this from an SVG file, wrapping the content in <svg>...</svg> "
-            "will both flip Y and silence this warning.",
-            n.source });
+            std::string(op) + ": profile polygon is wound clockwise; it is drawn"
+            " all the same. y points up here: if the path was pasted from an"
+            " SVG file, where it points down, it is upside down, so put it in"
+            " an <svg>; else reverse the order of its points",
+            n.source, /*advisory=*/true });
+    };
+
+    // One solid from the outlines of a profile, each made by `make`. An
+    // outline inside an odd number of the others is a hole in them.
+    auto solid_of = [&](const Profile& profile, const char* op,
+                        auto&& make) -> FlatMesh {
+        if (profile.size() == 1) {
+            warn_if_cw(profile.front(), op);
+            return make(profile.front());
+        }
+        const auto depths = detail::nesting_depths(profile);
+        const int deepest = *std::max_element(depths.begin(), depths.end());
+        FlatMesh solid;
+        for (int depth = 0; depth <= deepest; ++depth) {
+            std::vector<FlatMesh> level;
+            if (depth > 0) level.push_back(std::move(solid));
+            for (std::size_t i = 0; i < profile.size(); ++i) {
+                if (depths[i] == depth) level.push_back(make(profile[i]));
+            }
+            detail::BoolResult joined;
+            if (depth % 2 == 0) {
+                joined = join_solids(std::move(level), doc, n);
+            } else {
+                count_operands(level.size(), n);
+                joined = detail::boolean_combine(
+                    level, detail::BoolOp::Difference, node_index(doc, n));
+            }
+            if (!joined.ok) {
+                warnings.push_back({
+                    std::string(op) + ": the outlines of its <path> could"
+                    " not be combined (" + joined.error + ")", n.source });
+                return {};
+            }
+            solid = std::move(joined.mesh);
+        }
+        return solid;
+    };
+    // The triangles of a solid of `steps` copies of the profile.
+    auto check_size = [&](const Profile& profile, double steps) {
+        double points = 0;
+        for (const auto& outline : profile) {
+            points += static_cast<double>(outline.points.size());
+        }
+        const double triangles = 2 * points * (steps + 1);
+        const std::size_t limit = g_run.limits.max_triangles;
+        check_triangles(triangles < static_cast<double>(limit)
+            ? static_cast<std::size_t>(triangles) : limit + 1, n);
     };
 
     switch (n.type) {
         case NodeType::Extrude: {
             const auto& a = std::get<ExtrudeAttrs>(n.attrs);
-            // The v0.1 engine implements straight prismatic extrusion only;
+            // The engine implements straight prismatic extrusion only;
             // tapered (scale), drafted, and non-+z extrudes are reserved
             // (see docs/spec/language.md). The bundler rejects them earlier;
             // this second check catches hand-edited .fcadml that bypasses
@@ -770,23 +1302,19 @@ FlatMesh eval_3d(const Document& doc, const Node& n,
                     n.source });
                 return {};
             }
-            const auto height = eval_num(e, a.height_expr, n.source,
-                                          warnings, "extrude.height");
-            auto profile = first_2d_child();
-            if (!profile) {
-                warnings.push_back({ "extrude has no 2D profile child", n.source });
-                return {};
-            }
-            warn_if_cw(*profile, "extrude");
-            auto mesh = detail::extrude_linear(
-                *profile, height, node_index(doc, n));
-            // symmetric="true" centres the extrude on z=0 (output spans
-            // -h/2..+h/2). Implemented as a post-shift rather than a
-            // dedicated extrude_linear path so existing callers stay
-            // byte-identical for the default symmetric=false case.
+            const auto height = eval_positive(e, a.height_expr, n, warnings,
+                                              "extrude.height");
+            const auto profile = profile_of(doc, n, "extrude", e, warnings);
+            if (!height || profile.empty()) return {};
+            auto mesh = solid_of(profile, "extrude",
+                [&](const detail::Polygon2D& outline) {
+                    return detail::extrude_linear(outline, *height,
+                                                  node_index(doc, n));
+                });
+            // symmetric="true" centres the extrude on z=0.
             if (a.symmetric) {
                 apply_transform_to_mesh(mesh,
-                    Mat4::translation(0, 0, -height * 0.5));
+                    Mat4::translation(0, 0, -*height * 0.5));
             }
             return mesh;
         }
@@ -800,37 +1328,62 @@ FlatMesh eval_3d(const Document& doc, const Node& n,
             const auto axis = parse_axis_alias(a.axis);
             if (!axis) {
                 warnings.push_back({
-                    "revolve `axis=\"" + a.axis + "\"` is not a known axis"
+                    "revolve `axis=\"" + shown(a.axis) + "\"` is not a known axis"
                     " alias (expected x/y/z, +x/+y/+z, or -x/-y/-z)",
                     n.source });
                 return {};
             }
             const auto angle = eval_num(e, a.angle_expr, n.source,
                                           warnings, "revolve.angle");
-            // Rotational facet count. Empty `segments` attr falls
-            // back to the historical default (32). Authors bump
-            // this for hero renders / precision parts where the
-            // facet edges would otherwise be visible.
-            int segments = 32;
-            if (!a.segments_expr.empty()) {
-                const auto raw = eval_num(e, a.segments_expr, n.source,
-                                            warnings, "revolve.segments");
-                if (raw >= 3.0 && raw < 4096.0) {
-                    segments = static_cast<int>(raw);
-                } else {
-                    warnings.push_back({
-                        "revolve.segments out of range [3, 4096); "
-                        "using default 32", n.source });
-                }
-            }
-            auto profile = first_2d_child();
-            if (!profile) {
-                warnings.push_back({ "revolve has no 2D profile child", n.source });
+            if (!std::isfinite(angle) || angle == 0) {
+                warnings.push_back({
+                    "revolve: " + attribute("angle", a.angle_expr, angle) +
+                    " sweeps nothing; give an angle other than 0, up to 360",
+                    n.source });
                 return {};
             }
-            warn_if_cw(*profile, "revolve");
-            return detail::revolve(*profile, *axis, angle, segments,
-                                     node_index(doc, n));
+            if (std::abs(angle) > 360) {
+                warnings.push_back({
+                    "revolve: " + attribute("angle", a.angle_expr, angle) +
+                    " is more than a full turn, and a full turn is built;"
+                    " give an angle from -360 to 360", n.source });
+            }
+            const auto explicit_segments = eval_segments(
+                e, a.segments_expr, n, warnings, "revolve.segments");
+            const auto profile = profile_of(doc, n, "revolve", e, warnings);
+            if (profile.empty()) return {};
+
+            // The distance from the axis is the profile's x, or its y
+            // about the x axis.
+            double nearest = 0, furthest = 0;
+            for (const auto& outline : profile) {
+                for (const auto& p : outline.points) {
+                    const double r = axis->x != 0 ? p.y : p.x;
+                    nearest  = std::min(nearest, r);
+                    furthest = std::max(furthest, r);
+                }
+            }
+            const double reach = std::max(-nearest, furthest);
+            if (std::min(-nearest, furthest) > 1e-9 * reach) {
+                warnings.push_back({
+                    "revolve: the profile crosses the axis (it reaches from " +
+                    number(nearest) + " to " + number(furthest) + "), so the"
+                    " solid would pass through itself; keep the profile on"
+                    " one side of the axis", n.source });
+            }
+
+            int segments = kRevolveSegmentsDefault;
+            if (explicit_segments) {
+                segments = *explicit_segments;
+            } else if (const auto tolerance = curve_tolerance(doc)) {
+                segments = detail::curve_segments(reach, *tolerance);
+            }
+            check_size(profile, segments);
+            return solid_of(profile, "revolve",
+                [&](const detail::Polygon2D& outline) {
+                    return detail::revolve(outline, *axis, angle, segments,
+                                           node_index(doc, n));
+                });
         }
         case NodeType::Loft: {
             // Polyhedral loft: 2+ <sketch> children, each providing
@@ -856,9 +1409,7 @@ FlatMesh eval_3d(const Document& doc, const Node& n,
                     return;
                 }
                 if (nd.type == NodeType::Group) {
-                    // Transparent passthrough — `<for>` unrolling wraps
-                    // sketches in `<group iteration="...">` with no
-                    // transform.
+                    // A <for> leaves each of its sketches in a <group>.
                     const auto& ga = std::get<GroupAttrs>(nd.attrs);
                     if (ga.transform.empty()) {
                         for (auto& gc : doc.children(node_index(doc, nd))) {
@@ -868,8 +1419,10 @@ FlatMesh eval_3d(const Document& doc, const Node& n,
                     }
                 }
                 warnings.push_back({
-                    "loft: child must be <sketch> (or transparent "
-                    "<group>/<for> wrapping a sketch); ignoring",
+                    nd.type == NodeType::Group
+                        ? "loft: a <group> in it may not have a `transform`;"
+                          " place the sketch with its `origin`"
+                        : "loft: only a <sketch> can stand in it",
                     nd.source });
             };
             for (auto& child : doc.children(node_index(doc, n))) {
@@ -895,34 +1448,59 @@ FlatMesh eval_3d(const Document& doc, const Node& n,
                     return {};
                 }
             }
+            // Each section must lie further along than the one before:
+            // the faces between two that do not are flat or inside out.
+            const auto centre = [](const std::vector<Vec3>& ring) {
+                Vec3 c{ 0, 0, 0 };
+                for (const Vec3& v : ring) c = c + v;
+                return c * (1.0 / static_cast<double>(ring.size()));
+            };
+            // Twice the area of the ring, along the way it faces.
+            const auto facing = [](const std::vector<Vec3>& ring) {
+                Vec3 f{ 0, 0, 0 };
+                for (std::size_t i = 0; i < ring.size(); ++i) {
+                    f = f + ring[i].cross(ring[(i + 1) % ring.size()]);
+                }
+                return f;
+            };
+            int direction = 0;
+            for (std::size_t i = 0; i + 1 < sections.size(); ++i) {
+                const auto& a = sections[i].ring_3d;
+                const auto& b = sections[i + 1].ring_3d;
+                const Vec3 step = centre(b) - centre(a);
+                const Vec3 face = facing(a) + facing(b);
+                const double along = step.dot(face);
+                const std::string pair = "sections " + std::to_string(i + 1) +
+                                         " and " + std::to_string(i + 2);
+                if (std::abs(along) <= 1e-9 * step.length() * face.length() ||
+                    step.length() == 0) {
+                    warnings.push_back({
+                        "loft: " + pair + " lie in one plane, so there is"
+                        " no height between them; move one along its normal",
+                        n.source });
+                } else if (direction * along < 0) {
+                    warnings.push_back({
+                        "loft: " + pair + " go back the way the loft came,"
+                        " so it folds through itself; list the sections in"
+                        " order along the loft", n.source });
+                } else {
+                    direction = along > 0 ? 1 : -1;
+                }
+            }
             return detail::loft_polyhedral(sections, node_index(doc, n));
         }
         case NodeType::Sweep: {
             // <sweep> per spec §5.3: exactly two children, a 2D
             // profile and a <helix> guide curve. Find them, evaluate,
             // hand to detail::sweep_along_helix.
-            std::optional<detail::Polygon2D> profile;
             const Node* helix_node = nullptr;
             for (auto& child : doc.children(node_index(doc, n))) {
-                if (child.dead) continue;
-                if (child.type == NodeType::Param ||
-                    child.type == NodeType::Port) continue;
-                if (child.type == NodeType::Helix) {
+                if (!child.dead && child.type == NodeType::Helix) {
                     helix_node = &child;
-                    continue;
-                }
-                if (!profile) {
-                    if (auto p = eval_2d(doc, child, e, warnings)) {
-                        profile = std::move(p);
-                        continue;
-                    }
                 }
             }
-            if (!profile) {
-                warnings.push_back({
-                    "sweep: missing 2D profile child", n.source });
-                return {};
-            }
+            const auto profile = one_outline(doc, n, "sweep", e, warnings);
+            if (!profile) return {};
             warn_if_cw(*profile, "sweep");
             if (!helix_node) {
                 warnings.push_back({
@@ -931,31 +1509,32 @@ FlatMesh eval_3d(const Document& doc, const Node& n,
             }
 
             const auto& ha = std::get<HelixAttrs>(helix_node->attrs);
-            const auto rad = eval_num(e, ha.radius_expr,
-                helix_node->source, warnings, "helix.radius");
+            const auto rad = eval_positive(e, ha.radius_expr, *helix_node,
+                                           warnings, "helix.radius");
+            const auto tns = eval_positive(e, ha.turns_expr, *helix_node,
+                                           warnings, "helix.turns");
             const auto pit = eval_num(e, ha.pitch_expr,
                 helix_node->source, warnings, "helix.pitch");
-            const auto tns = eval_num(e, ha.turns_expr,
-                helix_node->source, warnings, "helix.turns");
             const auto tap = ha.taper_expr.empty() ? 0.0
                 : eval_num(e, ha.taper_expr,
                     helix_node->source, warnings, "helix.taper");
-
-            if (rad <= 0) {
+            if (!rad || !tns) return {};
+            if (*tns > kMaxHelixTurns) {
+                over_limit("helix: " + attribute("turns", ha.turns_expr, *tns) +
+                           " is above the limit of " + number(kMaxHelixTurns),
+                           *helix_node);
+            }
+            if (!std::isfinite(pit) || std::abs(pit) < 1e-12) {
                 warnings.push_back({
-                    "helix: radius must be positive", helix_node->source });
+                    "helix: " + attribute("pitch", ha.pitch_expr, pit) +
+                    " gives a flat ring, not a helix; use <revolve> for a"
+                    " ring", helix_node->source });
                 return {};
             }
-            if (tns <= 0) {
+            if (!std::isfinite(tap)) {
                 warnings.push_back({
-                    "helix: turns must be positive", helix_node->source });
-                return {};
-            }
-            if (std::abs(pit) < 1e-12) {
-                warnings.push_back({
-                    "helix: pitch=0 collapses to a planar circle "
-                    "(use <revolve> for that case)",
-                    helix_node->source });
+                    "helix: " + attribute("taper", ha.taper_expr, tap) +
+                    " must be a number", helix_node->source });
                 return {};
             }
 
@@ -965,28 +1544,89 @@ FlatMesh eval_3d(const Document& doc, const Node& n,
             } else if (!ha.direction.empty() && ha.direction != "ccw") {
                 warnings.push_back({
                     "helix: direction must be 'ccw' or 'cw'; got `" +
-                    ha.direction + "`", helix_node->source });
+                    shown(ha.direction) + "`", helix_node->source });
             }
 
+            // The profile's x is its distance outwards from the helix
+            // and its y its height along the axis.
+            Vec2 lo = profile->points.front(), hi = lo;
+            for (const Vec2& p : profile->points) {
+                lo = { std::min(lo.x, p.x), std::min(lo.y, p.y) };
+                hi = { std::max(hi.x, p.x), std::max(hi.y, p.y) };
+            }
+            const double end_radius = *rad + tap * *tns;
+            const double tall = hi.y - lo.y;
+            const double slack = 1e-9 * tall;
+            if (std::min(*rad, end_radius) + lo.x < -1e-9 * *rad) {
+                warnings.push_back({
+                    "sweep: the profile passes through the helix axis (its"
+                    " inner edge is at " +
+                    number(std::min(*rad, end_radius) + lo.x) + " from it), so"
+                    " the solid would pass through itself; use a larger"
+                    " `radius` or a smaller `taper`", helix_node->source });
+                // Joining a solid that winds through itself this often may
+                // never end, so no version draws it.
+                return {};
+            }
+            if (*tns > 1 && hi.x - lo.x > std::abs(tap) + slack) {
+                // How wide the flat top of one turn lies on the flat
+                // underside of the next, which `taper` moves outwards.
+                const double shift = pit > 0 ? tap : -tap;
+                double top[2] = { hi.x, lo.x }, under[2] = { hi.x, lo.x };
+                for (const Vec2& p : profile->points) {
+                    if (p.y >= hi.y - slack) {
+                        top[0] = std::min(top[0], p.x);
+                        top[1] = std::max(top[1], p.x);
+                    }
+                    if (p.y <= lo.y + slack) {
+                        under[0] = std::min(under[0], p.x + shift);
+                        under[1] = std::max(under[1], p.x + shift);
+                    }
+                }
+                const double shared = std::min(top[1], under[1]) -
+                                      std::max(top[0], under[0]);
+                if (tall > std::abs(pit) + slack) {
+                    warnings.push_back({
+                        "sweep: the profile is " + number(tall) +
+                        " tall but " + attribute("pitch", ha.pitch_expr, pit) +
+                        " is less, so each turn runs into the next; use a"
+                        " larger `pitch` or a shorter profile",
+                        helix_node->source });
+                } else if (tall >= std::abs(pit) - slack &&
+                           shared > 1e-9 * (hi.x - lo.x)) {
+                    warnings.push_back({
+                        "sweep: the profile is as tall as " +
+                        attribute("pitch", ha.pitch_expr, pit) + ", so each"
+                        " turn lies flat on the next and leaves a wall of no"
+                        " thickness inside; use a larger `pitch` or a"
+                        " shorter profile, or <revolve> for a solid ring",
+                        helix_node->source });
+                }
+            }
+
+            int segments_per_turn = kSweepSegmentsPerTurn;
+            if (const auto tolerance = curve_tolerance(doc)) {
+                segments_per_turn = detail::curve_segments(
+                    std::max(*rad, end_radius) + hi.x, *tolerance);
+            }
+            check_size({ *profile }, segments_per_turn * *tns);
             return detail::sweep_along_helix(
-                *profile, rad, pit, tns, tap, dir_sign,
-                /*segments_per_turn=*/32, node_index(doc, n));
+                *profile, *rad, pit, *tns, tap, dir_sign,
+                segments_per_turn, node_index(doc, n));
         }
         case NodeType::Chamfer: {
             const auto& a = std::get<ChamferAttrs>(n.attrs);
             const auto distance = eval_num(e, a.distance_expr, n.source,
                                               warnings, "chamfer.distance");
-            // Walk children — chamfer takes a single 3D input mesh
-            // (typically `<extrude>` or a boolean) and applies the bevel.
-            FlatMesh subject;
-            for (auto& child : doc.children(node_index(doc, n))) {
-                if (child.dead) continue;
-                FlatMesh sub = eval_node(doc, child, e, warnings, cache, depth);
-                if (!sub.vertices.empty()) {
-                    if (subject.vertices.empty()) subject = std::move(sub);
-                    else                          merge_mesh(subject, sub);
-                }
+            if (const auto angle = eval_num(e, a.angle_expr, n.source,
+                                            warnings, "chamfer.angle");
+                angle != 45) {
+                warnings.push_back({
+                    "chamfer: " + attribute("angle", a.angle_expr, angle) +
+                    " is not supported and the chamfer is cut at 45 degrees;"
+                    " remove `angle`", n.source });
             }
+            FlatMesh subject = merged(std::move(solids));
             if (subject.vertices.empty()) {
                 warnings.push_back({ "chamfer has no 3D child", n.source });
                 return {};
@@ -996,8 +1636,8 @@ FlatMesh eval_3d(const Document& doc, const Node& n,
                 // Syntax is validated by the bundler; a bad selector here
                 // means a hand-authored .fcadml skipped that check. Surface
                 // it and leave the mesh unmodified (no silent fallback).
-                warnings.push_back({ "chamfer: invalid select `" + a.select +
-                    "`: " + sp.error + "; mesh left unchanged", n.source });
+                warnings.push_back({ "chamfer: invalid select `" + shown(a.select) +
+                    "`: " + sp.error, n.source });
                 return subject;
             }
             auto chr = detail::chamfer(subject, distance, sp.selector,
@@ -1014,26 +1654,23 @@ FlatMesh eval_3d(const Document& doc, const Node& n,
             const auto& a = std::get<FilletAttrs>(n.attrs);
             const auto radius = eval_num(e, a.radius_expr, n.source,
                                             warnings, "fillet.radius");
-            FlatMesh subject;
-            for (auto& child : doc.children(node_index(doc, n))) {
-                if (child.dead) continue;
-                FlatMesh sub = eval_node(doc, child, e, warnings, cache, depth);
-                if (!sub.vertices.empty()) {
-                    if (subject.vertices.empty()) subject = std::move(sub);
-                    else                          merge_mesh(subject, sub);
-                }
-            }
+            FlatMesh subject = merged(std::move(solids));
             if (subject.vertices.empty()) {
                 warnings.push_back({ "fillet has no 3D child", n.source });
                 return {};
             }
             auto sp = cadml::parse_selector(a.select);
             if (!sp.ok) {
-                warnings.push_back({ "fillet: invalid select `" + a.select +
-                    "`: " + sp.error + "; mesh left unchanged", n.source });
+                warnings.push_back({ "fillet: invalid select `" + shown(a.select) +
+                    "`: " + sp.error, n.source });
                 return subject;
             }
-            auto fr = detail::fillet(subject, radius, sp.selector,
+            // Before 0.4 a round had the facets of a 16-sided circle.
+            const auto tolerance = curve_tolerance(doc);
+            const int segments = tolerance
+                ? detail::curve_segments(radius, *tolerance)
+                : detail::kFilletCylinderSegments;
+            auto fr = detail::fillet(subject, radius, sp.selector, segments,
                                       node_index(doc, n));
             if (!fr.ok) {
                 warnings.push_back({ fr.error, n.source });
@@ -1074,28 +1711,19 @@ FlatMesh eval_3d(const Document& doc, const Node& n,
                 const auto& ea = std::get<ExtrudeAttrs>(child_3d->attrs);
                 const auto height = eval_num(e, ea.height_expr,
                     child_3d->source, warnings, "extrude.height");
-                std::optional<detail::Polygon2D> profile;
-                for (auto& gc : doc.children(node_index(doc, *child_3d))) {
-                    if (gc.dead) continue;
-                    if (auto p = eval_2d(doc, gc, e, warnings)) {
-                        profile = std::move(p);
-                        break;
-                    }
-                }
-                if (!profile) {
-                    warnings.push_back({
-                        "shell: child <extrude> has no 2D profile",
-                        n.source });
-                    return {};
-                }
+                const auto profile =
+                    one_outline(doc, *child_3d, "shell", e, warnings);
+                if (!profile) return {};
 
                 // Resolve `open`. Two forms are accepted:
                 //   * legacy keywords `start` / `end` (and `start end`),
                 //     mapping to the -Z / +Z cap faces, and
                 //   * a §13 face selector (e.g. face:normal=+z,
                 //     face:position.z=0), evaluated against the two cap
-                //     faces (start = -Z at z=0, end = +Z at z=height).
+                //     faces (start = the lower, end = the upper).
                 // Empty = closed; open="all" is invalid (spec §12.4).
+                // Where the shell stands; its extrude would stand there too.
+                const double bottom = ea.symmetric ? -height * 0.5 : 0.0;
                 bool open_start = false, open_end = false;
                 {
                     const std::string raw = a.open;
@@ -1125,17 +1753,17 @@ FlatMesh eval_3d(const Document& doc, const Node& n,
                         } else {
                             auto sp = cadml::parse_selector(s);
                             if (!sp.ok) {
-                                warnings.push_back({ "shell open=`" + s + "`: " +
-                                    sp.error + "; treating shell as closed",
+                                warnings.push_back({ "shell open=`" + shown(s) + "`: " +
+                                    sp.error,
                                     n.source });
                             } else if (sp.selector.is_all()) {
                                 warnings.push_back({ "shell open=\"all\" is "
-                                    "invalid (would remove every face); "
-                                    "treating shell as closed", n.source });
+                                    "invalid (would remove every face)",
+                                    n.source });
                             } else if (!sp.selector.is_face()) {
                                 warnings.push_back({ "shell open expects a face "
-                                    "selector (face:…) or `start`/`end`; "
-                                    "treating shell as closed", n.source });
+                                    "selector (face:…) or `start`/`end`",
+                                    n.source });
                             } else {
                                 double cx = 0, cy = 0;
                                 for (const auto& pt : profile->points) {
@@ -1148,15 +1776,16 @@ FlatMesh eval_3d(const Document& doc, const Node& n,
                                 const double area = std::fabs(
                                     detail::polygon_signed_area(*profile));
                                 const cadml::FaceProps start_cap{
-                                    {0, 0, -1}, {cx, cy, 0.0}, area };
+                                    {0, 0, -1}, {cx, cy, bottom}, area };
                                 const cadml::FaceProps end_cap{
-                                    {0, 0, 1}, {cx, cy, height}, area };
+                                    {0, 0, 1}, {cx, cy, bottom + height}, area };
                                 open_start = sp.selector.matches(start_cap);
                                 open_end   = sp.selector.matches(end_cap);
                                 if (!open_start && !open_end) {
-                                    warnings.push_back({ "shell open=`" + s +
-                                        "` matched no cap face; shell will be "
-                                        "closed", n.source });
+                                    warnings.push_back({ "shell open=`" + shown(s) +
+                                        "` matched no cap face; the caps are at"
+                                        " z=" + number(bottom) + " and z=" +
+                                        number(bottom + height), n.source });
                                 }
                             }
                         }
@@ -1170,35 +1799,36 @@ FlatMesh eval_3d(const Document& doc, const Node& n,
                     warnings.push_back({ sr.error, n.source });
                     // Fall back to the unshelled subject so the user
                     // still sees something.
-                    return detail::extrude_linear(*profile, height,
+                    sr.mesh = detail::extrude_linear(*profile, height,
                         node_index(doc, *child_3d));
+                }
+                if (ea.symmetric) {
+                    apply_transform_to_mesh(sr.mesh,
+                        Mat4::translation(0, 0, bottom));
                 }
                 return sr.mesh;
             }
 
             warnings.push_back({
-                "shell: child must be <extrude> (got an unsupported"
-                " node type — <revolve> is a planned follow-up)",
+                "shell: works only on an <extrude>, and this holds something"
+                " else",
                 n.source });
             return {};
         }
         case NodeType::Union:
         case NodeType::Difference:
         case NodeType::Intersect: {
-            // Each child evaluates to a 3D mesh via eval_node, which
-            // handles primitives AND <group> wrappers (so a bundler
-            // assembly's `<group transform="..."><extrude/></group>`
-            // composes correctly inside booleans).
-            std::vector<FlatMesh> inputs;
-            for (auto& child : doc.children(node_index(doc, n))) {
-                if (child.dead) continue;
-                FlatMesh sub = eval_node(doc, child, e, warnings, cache, depth);
-                if (!sub.vertices.empty()) inputs.push_back(std::move(sub));
+            detail::BoolResult br;
+            if (n.type == NodeType::Union) {
+                br = join_solids(std::move(solids), doc, n);
+            } else {
+                count_operands(solids.size(), n);
+                br = detail::boolean_combine(
+                    solids, n.type == NodeType::Difference
+                                ? detail::BoolOp::Difference
+                                : detail::BoolOp::Intersect,
+                    node_index(doc, n));
             }
-            const auto op = (n.type == NodeType::Union)      ? detail::BoolOp::Union
-                          : (n.type == NodeType::Difference) ? detail::BoolOp::Difference
-                                                              : detail::BoolOp::Intersect;
-            auto br = detail::boolean_combine(inputs, op, node_index(doc, n));
             if (!br.ok) {
                 warnings.push_back({ br.error, n.source });
                 return {};
@@ -1206,22 +1836,16 @@ FlatMesh eval_3d(const Document& doc, const Node& n,
             return br.mesh;
         }
         case NodeType::Hull: {
-            // Convex hull of all 3D-producing children. Same child-
-            // collection pattern as the booleans above. Single child
+            // Convex hull of all 3D-producing children. Single child
             // is allowed (returns the hull of that single solid);
             // empty child list is a warning.
-            std::vector<FlatMesh> inputs;
-            for (auto& child : doc.children(node_index(doc, n))) {
-                if (child.dead) continue;
-                FlatMesh sub = eval_node(doc, child, e, warnings, cache, depth);
-                if (!sub.vertices.empty()) inputs.push_back(std::move(sub));
-            }
-            if (inputs.empty()) {
+            if (solids.empty()) {
                 warnings.push_back({
                     "hull: no 3D children", n.source });
                 return {};
             }
-            auto hr = detail::hull_combine(inputs, node_index(doc, n));
+            count_operands(solids.size(), n);
+            auto hr = detail::hull_combine(solids, node_index(doc, n));
             if (!hr.ok) {
                 warnings.push_back({ hr.error, n.source });
                 return {};
@@ -1238,26 +1862,20 @@ FlatMesh eval_3d(const Document& doc, const Node& n,
             // subtracted in turn.
             const auto& a = std::get<CutAttrs>(n.attrs);
 
-            // Collect children. First = target, rest = freeform cutters.
-            std::vector<FlatMesh> children;
-            for (auto& child : doc.children(node_index(doc, n))) {
-                if (child.dead) continue;
-                FlatMesh sub = eval_node(doc, child, e, warnings, cache, depth);
-                if (!sub.vertices.empty()) children.push_back(std::move(sub));
-            }
-            if (children.empty()) {
+            // First = target, rest = freeform cutters.
+            if (solids.empty()) {
                 warnings.push_back({
                     "cut: no target mesh (first child must produce geometry)",
                     n.source });
                 return {};
             }
-            FlatMesh target = std::move(children[0]);
+            FlatMesh target = std::move(solids[0]);
 
             // Validate face attribute.
             const std::string& face = a.face;
             if (face != "start" && face != "end") {
                 warnings.push_back({
-                    "cut: face must be `start` or `end` (got `" + face + "`)",
+                    "cut: face must be `start` or `end` (got `" + shown(face) + "`)",
                     n.source });
                 return target;
             }
@@ -1275,7 +1893,25 @@ FlatMesh eval_3d(const Document& doc, const Node& n,
                 } else {
                     warnings.push_back({
                         "cut: type must be one of miter/bevel/compound (got `" +
-                        cut_type + "`)", n.source });
+                        shown(cut_type) + "`)", n.source });
+                    return target;
+                }
+                // At 90 degrees the cutting plane runs along the stock.
+                const bool compound = cut_type == "compound";
+                const struct {
+                    double angle; const char* name; const std::string& expr;
+                } angles[] = {
+                    { miter_deg, compound ? "miter" : "angle",
+                      compound ? a.miter_expr : a.angle_expr },
+                    { bevel_deg, compound ? "bevel" : "angle",
+                      compound ? a.bevel_expr : a.angle_expr },
+                };
+                for (const auto& [angle, name, expr] : angles) {
+                    if (std::abs(angle) < 90) continue;   // false for NaN
+                    warnings.push_back({
+                        "cut: " + attribute(name, expr, angle) + " must be"
+                        " between -90 and 90 degrees; nothing is cut",
+                        n.source });
                     return target;
                 }
 
@@ -1337,19 +1973,31 @@ FlatMesh eval_3d(const Document& doc, const Node& n,
                     apply_transform_to_mesh(slab,
                         Mat4::translation(pivot_x, pivot_y, face_z) * rot);
 
-                    // Bounding box for the slab so steep angles don't
-                    // accidentally clip the opposite face. cut_depth
-                    // approximates how far into the stock the rotated
-                    // slab dips along z.
-                    const double max_tan = std::max(
-                        std::abs(miter_deg) > 0.01
-                            ? std::abs(std::tan(miter_deg * 3.14159265358979323846 / 180.0))
-                            : 0.0,
-                        std::abs(bevel_deg) > 0.01
-                            ? std::abs(std::tan(bevel_deg * 3.14159265358979323846 / 180.0))
-                            : 0.0);
-                    const double cut_depth = (extent / 2) * max_tan;
-                    const double bound_h = std::min(cut_depth + extent, stock_len) + 2 * pad;
+                    // How far along the stock the cutting plane runs from
+                    // the face: the furthest of the four corners below it.
+                    const Vec3 normal = rot.transform_direction({ 0, 0, 1 });
+                    double cut_depth = 0;
+                    for (const double x : { mnx, mxx }) {
+                        for (const double y : { mny, mxy }) {
+                            cut_depth = std::max(cut_depth, sign *
+                                (normal.x * (x - pivot_x) +
+                                 normal.y * (y - pivot_y)) / normal.z);
+                        }
+                    }
+                    if (cut_depth > stock_len * (1 + 1e-9)) {
+                        const auto& steep =
+                            angles[std::abs(miter_deg) >= std::abs(bevel_deg) ? 0 : 1];
+                        warnings.push_back({
+                            "cut: at " +
+                            attribute(steep.name, steep.expr, steep.angle) +
+                            " the cut runs " + number(cut_depth) + " along"
+                            " the stock, which is only " + number(stock_len) +
+                            " long, so it comes out of the far end; use a"
+                            " smaller angle or longer stock", n.source });
+                    }
+                    // Keep the slab to the part of the stock it cuts.
+                    const double bound_h =
+                        std::min(cut_depth, stock_len) + 2 * pad;
 
                     auto bound_profile = detail::tessellate_rect(
                         mnx - pad, mny - pad, dx + 2 * pad, dy + 2 * pad);
@@ -1393,30 +2041,94 @@ FlatMesh eval_3d(const Document& doc, const Node& n,
             }
 
             // ── Mode 2: freeform cutters (additional children) ───────
-            for (std::size_t i = 1; i < children.size(); ++i) {
-                std::vector<FlatMesh> diff_inputs;
-                diff_inputs.push_back(std::move(target));
-                diff_inputs.push_back(std::move(children[i]));
-                auto dr = detail::boolean_combine(
-                    diff_inputs, detail::BoolOp::Difference, node_index(doc, n));
-                if (!dr.ok) {
-                    warnings.push_back({
-                        std::string("cut: freeform subtract failed: ") + dr.error,
-                        n.source });
-                    target = std::move(diff_inputs[0]);
-                    break;
-                }
-                target = std::move(dr.mesh);
+            if (solids.size() == 1) return target;
+            count_operands(solids.size(), n);
+            solids[0] = std::move(target);
+            auto dr = detail::boolean_combine(
+                solids, detail::BoolOp::Difference, node_index(doc, n));
+            if (!dr.ok) {
+                warnings.push_back({
+                    std::string("cut: freeform subtract failed: ") + dr.error,
+                    n.source });
+                return std::move(solids[0]);
             }
-            return target;
+            return std::move(dr.mesh);
         }
         default:
+            // Only <helix> gets here: eval_node sends nothing else.
             warnings.push_back({
-                "unsupported 3D node type (B2.x supports extrude, revolve,"
-                " union, difference, intersect)",
-                n.source });
+                "helix: draws nothing by itself; it is the path of a <sweep>,"
+                " so put it in one beside a profile", n.source });
             return {};
     }
+}
+
+CADML_NOINLINE void report_empty_operand(const Node& n, const Node& child,
+                                         Diagnostics& warnings)
+{
+    warnings.push_back({
+        n.type == NodeType::Difference
+            ? "difference: the first shape is empty, so there is nothing to"
+              " cut from"
+            : "intersect: a shape in it is empty, so the result is empty",
+        child.source });
+}
+
+// 3D dispatch. The evaluation recurses through here once for each element
+// inside another, and a program's stack may be small (1 MB on Windows, half
+// that in a thread on macOS). So this keeps next to nothing on the stack:
+// it evaluates the children, and build_3d does the work once they are done.
+FlatMesh eval_3d(const Document& doc, const Node& n,
+                  ExpressionEvaluator& e,
+                  Diagnostics& warnings,
+                  FlatMeshCache* cache,
+                  int depth)
+{
+    std::vector<FlatMesh> solids;
+    const bool intersect  = n.type == NodeType::Intersect;
+    const bool difference = n.type == NodeType::Difference;
+    if (intersect || difference || n.type == NodeType::Union ||
+        n.type == NodeType::Hull || n.type == NodeType::Cut ||
+        n.type == NodeType::Chamfer || n.type == NodeType::Fillet) {
+        bool first = true;
+        for (auto& child : doc.children(node_index(doc, n))) {
+            if (child.dead || child.type == NodeType::Param ||
+                child.type == NodeType::Port) {
+                continue;
+            }
+            const auto errors_before = warnings.errors();
+            FlatMesh sub = eval_node(doc, child, e, warnings, cache, depth);
+            // Nothing minus a cutter is nothing, and so is what a shape
+            // shares with nothing. Leaving the empty child out would
+            // turn the next one into the result.
+            if (sub.vertices.empty() &&
+                (intersect || (difference && first))) {
+                // Its own error has said why it is empty.
+                if (warnings.errors() == errors_before) {
+                    report_empty_operand(n, child, warnings);
+                }
+                return {};
+            }
+            first = false;
+            if (!sub.vertices.empty()) solids.push_back(std::move(sub));
+        }
+    }
+    return build_3d(doc, n, e, warnings, std::move(solids));
+}
+
+// Siblings make one solid.
+CADML_NOINLINE FlatMesh join_siblings(std::vector<FlatMesh> solids,
+                                      const Document& doc, const Node& parent,
+                                      Diagnostics& warnings)
+{
+    auto joined = join_solids(std::move(solids), doc, parent);
+    if (!joined.ok) {
+        warnings.push_back({
+            "shapes in this element overlap but could not be joined into one"
+            " solid (" + joined.error + "); its volume counts the overlap"
+            " twice", parent.source, /*advisory=*/true });
+    }
+    return std::move(joined.mesh);
 }
 
 // Walk a node's children and union every geometry-producing result.
@@ -1424,37 +2136,48 @@ FlatMesh eval_3d(const Document& doc, const Node& n,
 // through eval_node so the dispatch table lives in one place.
 FlatMesh eval_geometry_children(const Document& doc, const Node& parent,
                                   ExpressionEvaluator& e,
-                                  std::vector<FlatEvalError>& warnings,
+                                  Diagnostics& warnings,
                                   FlatMeshCache* cache,
                                   int depth)
 {
-    FlatMesh out;
+    std::vector<FlatMesh> solids;
     for (auto& child : doc.children(node_index(doc, parent))) {
         if (child.dead) continue;
         FlatMesh sub = eval_node(doc, child, e, warnings, cache, depth);
-        if (!sub.vertices.empty()) merge_mesh(out, sub);
+        if (!sub.vertices.empty()) solids.push_back(std::move(sub));
     }
-    return out;
+    return join_siblings(std::move(solids), doc, parent, warnings);
+}
+
+CADML_NOINLINE Mat4 group_transform(const Node& group_node,
+                                    ExpressionEvaluator& e,
+                                    Diagnostics& warnings)
+{
+    const auto subbed = substitute_transform_exprs(
+        std::get<GroupAttrs>(group_node.attrs).transform, e,
+        group_node.source, warnings);
+    return parse_transform_string(subbed, group_node.source, warnings);
 }
 
 // <group transform="..."> — evaluate children, then apply the
 // transform to the result mesh (vertices + normals).
 FlatMesh eval_group(const Document& doc, const Node& group_node,
                      ExpressionEvaluator& e,
-                     std::vector<FlatEvalError>& warnings,
+                     Diagnostics& warnings,
                      FlatMeshCache* cache,
                      int depth)
 {
     const auto& ga = std::get<GroupAttrs>(group_node.attrs);
+    if (ga.transform.empty()) {
+        return eval_geometry_children(doc, group_node, e, warnings, cache,
+                                      depth);
+    }
+    const Mat4 M = group_transform(group_node, e, warnings);
+    // Curves inside are faceted for the size they have once scaled.
+    const FrameGuard frame(M);
     FlatMesh inner = eval_geometry_children(doc, group_node, e, warnings,
                                               cache, depth);
-    if (!ga.transform.empty()) {
-        const auto subbed = substitute_transform_exprs(
-            ga.transform, e, group_node.source, warnings);
-        const Mat4 M = parse_transform_string(
-            subbed, group_node.source, warnings);
-        apply_transform_to_mesh(inner, M);
-    }
+    apply_transform_to_mesh(inner, M);
     return inner;
 }
 
@@ -1492,25 +2215,27 @@ bool inside_svg_frame() noexcept { return g_svg_depth > 0; }
 
 FlatMesh eval_svg(const Document& doc, const Node& svg_node,
                    ExpressionEvaluator& e,
-                   std::vector<FlatEvalError>& warnings,
+                   Diagnostics& warnings,
                    FlatMeshCache* cache,
                    int depth)
 {
     SvgDepthGuard guard;
+    const Mat4 flip = Mat4::scaling(1, -1, 1);
+    const FrameGuard frame(flip);
     FlatMesh inner = eval_geometry_children(doc, svg_node, e, warnings,
                                               cache, depth);
-    apply_transform_to_mesh(inner, Mat4::scaling(1, -1, 1));
+    apply_transform_to_mesh(inner, flip);
     return inner;
 }
 
 // Bind <param> children of `part_node` into `e`. If a default
 // expression throws (div-by-zero, undefined identifier, …) surface the
 // rich message as a warning so the user knows why a downstream
-// expression references an unbound param. promote_fatal_eval_warnings
-// keys off the div/mod-by-zero prefix and reclassifies to a hard error.
+// expression references an unbound param. always_an_error
+// finds division and modulo by zero in it.
 void bind_part_params(const Document& doc, const Node& part_node,
                        ExpressionEvaluator& e,
-                       std::vector<FlatEvalError>& warnings)
+                       Diagnostics& warnings)
 {
     for (auto& child : doc.children(node_index(doc, part_node))) {
         if (child.dead) continue;
@@ -1521,8 +2246,8 @@ void bind_part_params(const Document& doc, const Node& part_node,
             e.set_param(pa.name, *v);
         } else if (!errs.empty()) {
             warnings.push_back({
-                "param `" + pa.name +
-                "` default expression `" + pa.value_expr +
+                "param `" + shown(pa.name) +
+                "` default expression `" + shown(pa.value_expr) +
                 "` failed: " + errs.front().message,
                 child.source });
         }
@@ -1530,42 +2255,21 @@ void bind_part_params(const Document& doc, const Node& part_node,
 }
 
 FlatMesh eval_part(const Document& doc, const Node& part_node,
-                    std::vector<FlatEvalError>& warnings,
+                    Diagnostics& warnings,
                     FlatMeshCache* cache)
 {
     ExpressionEvaluator e;
     bind_part_params(doc, part_node, e, warnings);
     return eval_geometry_children(doc, part_node, e, warnings, cache,
-                                    /*depth=*/0);
+                                  /*depth=*/0);
 }
 
-// Inside an imported def's body, a sub-instance's `ref_name` is local
-// to that def's namespace. The host's def index keys the imported
-// type as "<containing-def>.<ref_name>" (assigned by the bundler's
-// merge_imported_doc). Resolve by trying the qualified name first
-// then falling back to the bare name.
-//
-// Mirror of the same fix in libcadml_compile's validate_param_overrides
-// — engine resolution should match bundler resolution.
+// Def names are unique across the document: the bundler gives each imported
+// def its own (`arm.bolt`) and points instances at it.
 std::int64_t resolve_def_for_instance(const Document& doc,
                                         const Node& inst_node)
 {
-    const auto& ia = std::get<InstanceAttrs>(inst_node.attrs);
-    // Walk up to the closest Def/Part ancestor and qualify with its name.
-    auto cur = inst_node.parent;
-    while (cur != NO_NODE) {
-        const auto& a = doc.nodes[cur];
-        std::string prefix;
-        if (a.type == NodeType::Def)       prefix = std::get<DefAttrs>(a.attrs).name;
-        else if (a.type == NodeType::Part) prefix = std::get<PartAttrs>(a.attrs).name;
-        if (!prefix.empty()) {
-            const auto it = doc.defs.find(prefix + "." + ia.ref_name);
-            if (it != doc.defs.end()) return static_cast<std::int64_t>(it->second);
-            break;   // closest ancestor wins; don't keep walking
-        }
-        cur = a.parent;
-    }
-    const auto it = doc.defs.find(ia.ref_name);
+    const auto it = doc.defs.find(std::get<InstanceAttrs>(inst_node.attrs).ref_name);
     if (it == doc.defs.end()) return -1;
     return static_cast<std::int64_t>(it->second);
 }
@@ -1595,31 +2299,21 @@ std::int64_t resolve_def_for_instance(const Document& doc,
 // authored at the def. Future work could carry both via a separate
 // channel if highlighting wants it.
 //
-// Override-of-unknown-param note: an override targeting
-// a param the def doesn't declare gets stuffed into the eval scope and
-// is unreferenced (silently no-op). Matches the bundler's
-// validate_param_overrides — both layers are deliberately permissive
-// here.
-//
-// Instance-children note: a flat-doc instance with own
-// children (`<plate><something/></plate>`) ignores the children
-// entirely; only the def's body is walked. The bundler doesn't emit
-// such constructs, but a hand-crafted .fcadml could. Children are
-// dropped without warning.
+// An override of a param the def does not declare, and an element written
+// inside an instance, have no effect here; the compiler reports both.
 FlatMesh eval_instance(const Document& doc, const Node& inst_node,
                         ExpressionEvaluator& caller_scope,
-                        std::vector<FlatEvalError>& warnings,
+                        Diagnostics& warnings,
                         FlatMeshCache* cache,
                         int depth)
 {
     const auto& ia = std::get<InstanceAttrs>(inst_node.attrs);
 
     if (depth >= kMaxInstanceDepth) {
-        warnings.push_back({
-            "instance `" + ia.ref_name + "`: recursion depth exceeded "
-            "(possible self-referential def chain); aborting",
-            inst_node.source });
-        return {};
+        over_limit("instance `" + shown(ia.ref_name) + "`: defs are used"
+                   " inside each other more than " +
+                   std::to_string(kMaxInstanceDepth) + " deep; a def may"
+                   " not use itself", inst_node);
     }
 
     const auto def_resolved = resolve_def_for_instance(doc, inst_node);
@@ -1652,8 +2346,9 @@ FlatMesh eval_instance(const Document& doc, const Node& inst_node,
         auto v = caller_scope.evaluate_number(expr, inst_node.source, errs);
         if (!v) {
             warnings.push_back({
-                "instance `" + ia.ref_name + "`: cannot evaluate override `" +
-                name + "=" + expr + "` in caller scope", inst_node.source });
+                "instance `" + shown(ia.ref_name) +
+                "`: cannot evaluate override `" + shown(name + "=" + expr) +
+                "` in caller scope", inst_node.source });
             continue;
         }
         override_values.emplace(name, *v);
@@ -1668,29 +2363,38 @@ FlatMesh eval_instance(const Document& doc, const Node& inst_node,
       : (def_node.type == NodeType::Part) ? std::get<PartAttrs>(def_node.attrs).name
                                            : ia.ref_name;
 
+    // What a def draws depends on the scale it is drawn at, which sets
+    // its facets.
     if (cache) {
-        if (auto* hit = FlatMeshCacheAccess::lookup(
-                *cache, canonical_def_name, override_values)) {
-            return *hit;     // copy out — caller may transform/merge
-        }
+        override_values.emplace("", g_run.scale);
+        const auto* hit = FlatMeshCacheAccess::lookup(
+            *cache, canonical_def_name, override_values);
+        override_values.erase("");
+        if (hit) return *hit;     // copy out — caller may transform/merge
     }
+    const auto diagnostics_before = warnings.reports();
 
-    // Stage 2: build the def's scope — defaults first, then overrides.
+    // Stage 2: build the def's scope in declaration order, an override in
+    // place of its param's default, so params derived from it follow.
     // Same diagnostic propagation as eval_part above so a
-    // div-by-zero in a def's param default surfaces (and gets
-    // promoted to an error by promote_fatal_eval_warnings).
+    // div-by-zero in a def's param default surfaces.
     ExpressionEvaluator def_scope;
     for (auto& child : doc.children(def_idx)) {
         if (child.dead) continue;
         if (child.type != NodeType::Param) continue;
         const auto& pa = std::get<ParamAttrs>(child.attrs);
+        if (const auto o = override_values.find(pa.name);
+            o != override_values.end()) {
+            def_scope.set_param(pa.name, o->second);
+            continue;
+        }
         std::vector<ExpressionError> errs;
         if (auto v = def_scope.evaluate_number(pa.value_expr, child.source, errs)) {
             def_scope.set_param(pa.name, *v);
         } else if (!errs.empty()) {
             warnings.push_back({
-                "param `" + pa.name +
-                "` default expression `" + pa.value_expr +
+                "param `" + shown(pa.name) +
+                "` default expression `" + shown(pa.value_expr) +
                 "` failed: " + errs.front().message,
                 child.source });
         }
@@ -1701,116 +2405,84 @@ FlatMesh eval_instance(const Document& doc, const Node& inst_node,
 
     auto mesh = eval_geometry_children(doc, def_node, def_scope, warnings,
                                          cache, depth + 1);
-    if (cache) {
+    // A hit reports nothing, so only what was built without a word is kept.
+    if (cache && warnings.reports() == diagnostics_before) {
+        override_values.emplace("", g_run.scale);
         FlatMeshCacheAccess::store(*cache, canonical_def_name,
                                      override_values, mesh);
     }
     return mesh;
 }
 
-// Walk every descendant of `root` looking for the first 2D
-// primitive that carries a non-empty SVG `fill="..."` attribute,
-// or — when the walk crosses an Instance of a Def whose original
-// `<part color="...">` was preserved by the bundler — the def's
-// stored colour. Returns the colour verbatim; colour-name
-// canonicalisation (e.g. "red" → "#ff0000") happens later inside
-// parse_color_rgba.
-//
-// Pre-order DFS by node order: matches authoring intent of "first
-// shape's colour wins" and is independent of how the bundler
-// permutes siblings.
+// Visit `root` and everything below it in document order, going from an
+// instance into its def (each def once), until `found` returns true. The
+// document may nest far deeper than the stack allows, so this keeps its
+// own.
+template <typename Found>
+void walk_drawn(const Document& doc, const Node& root, Found&& found) {
+    std::unordered_set<std::uint32_t> visited_defs;
+    std::vector<std::uint32_t> pending{ node_index(doc, root) };
+    while (!pending.empty()) {
+        const std::uint32_t index = pending.back();
+        pending.pop_back();
+        const Node& n = doc.nodes[index];
+        if (found(n)) return;
+        const auto first = static_cast<std::ptrdiff_t>(pending.size());
+        const auto add_children = [&](std::uint32_t parent) {
+            for (const auto& c : doc.children(parent)) {
+                if (!c.dead) pending.push_back(node_index(doc, c));
+            }
+        };
+        if (n.type == NodeType::Instance) {
+            const auto it = doc.defs.find(
+                std::get<InstanceAttrs>(n.attrs).ref_name);
+            if (it != doc.defs.end() &&
+                doc.nodes[it->second].type == NodeType::Def &&
+                visited_defs.insert(it->second).second) {
+                if (found(doc.nodes[it->second])) return;
+                add_children(it->second);
+            }
+        }
+        add_children(index);
+        std::reverse(pending.begin() + first, pending.end());
+    }
+}
+
+// The colour of a part that declares none: the first `fill` of a 2D
+// primitive below it, or the colour the bundler left on the def of an
+// imported `<part color>`, whichever comes first. Names such as "red" are
+// resolved later, in parse_color_rgba.
 std::string first_descendant_fill(const Document& doc, const Node& root) {
-    std::string found;
-    auto check = [&](const Node& n) -> bool {
-        return std::visit([&](const auto& a) -> bool {
+    std::string colour;
+    walk_drawn(doc, root, [&](const Node& n) {
+        std::visit([&](const auto& a) {
             using A = std::decay_t<decltype(a)>;
             if constexpr (std::is_same_v<A, CircleAttrs> ||
                           std::is_same_v<A, RectAttrs>   ||
                           std::is_same_v<A, PathAttrs>) {
-                if (!a.fill.empty()) { found = a.fill; return true; }
+                colour = a.fill;
+            } else if constexpr (std::is_same_v<A, DefAttrs>) {
+                colour = a.color;
             }
-            return false;
         }, n.attrs);
-    };
-    std::function<bool(const Node&)> walk = [&](const Node& n) {
-        if (check(n)) return true;
-        // When the walk crosses an Instance, follow it into the
-        // referenced def. The def's own colour (set by the bundler
-        // when the imported `<part color="…">` was converted) wins
-        // first; otherwise we recurse into the def body so a `fill=`
-        // on a child primitive can still propagate. Tracking
-        // `visited_defs` prevents an infinite loop on cyclic refs
-        // (`check_def_cycles` catches them earlier, but guard here
-        // too — colour lookup must not crash on malformed input).
-        std::unordered_set<std::uint32_t> visited_defs;
-        std::function<bool(const Node&)> walk_inner;
-        walk_inner = [&](const Node& nd) {
-            if (check(nd)) return true;
-            if (nd.type == NodeType::Instance) {
-                const auto& ia = std::get<InstanceAttrs>(nd.attrs);
-                const auto it = doc.defs.find(ia.ref_name);
-                if (it != doc.defs.end() &&
-                    visited_defs.insert(it->second).second) {
-                    const auto& def_node = doc.nodes[it->second];
-                    if (def_node.type == NodeType::Def) {
-                        const auto& da = std::get<DefAttrs>(def_node.attrs);
-                        if (!da.color.empty()) {
-                            found = da.color;
-                            return true;
-                        }
-                        for (const auto& dc : doc.children(it->second)) {
-                            if (dc.dead) continue;
-                            if (walk_inner(dc)) return true;
-                        }
-                    }
-                }
-            }
-            for (const auto& c : doc.children(node_index(doc, nd))) {
-                if (c.dead) continue;
-                if (walk_inner(c)) return true;
-            }
-            return false;
-        };
-        return walk_inner(n);
-    };
-    walk(root);
-    return found;
+        return !colour.empty();
+    });
+    return colour;
 }
 
-// The texture a part inherits when it declares none of its own: the
-// first Instance (pre-order, following instances into their defs) whose
-// def carries a `texture` — the carrier the bundler leaves on a def
-// converted from an imported `<part texture="…">`. Mirrors the def-colour
-// half of first_descendant_fill; there is no primitive-level texture
-// analogue of `fill=`.
+// The texture of a part that declares none: that of the first def below
+// it which carries one, as the bundler leaves on the def of an imported
+// `<part texture>`.
 const TextureAttrs* first_descendant_def_texture(const Document& doc,
                                                   const Node& root) {
-    std::unordered_set<std::uint32_t> visited_defs;
-    std::function<const TextureAttrs*(const Node&)> walk;
-    walk = [&](const Node& nd) -> const TextureAttrs* {
-        if (nd.type == NodeType::Instance) {
-            const auto& ia = std::get<InstanceAttrs>(nd.attrs);
-            const auto it = doc.defs.find(ia.ref_name);
-            if (it != doc.defs.end() &&
-                visited_defs.insert(it->second).second) {
-                const auto& def_node = doc.nodes[it->second];
-                if (def_node.type == NodeType::Def) {
-                    const auto& da = std::get<DefAttrs>(def_node.attrs);
-                    if (!da.texture.empty()) return &da.texture;
-                    for (const auto& dc : doc.children(it->second)) {
-                        if (dc.dead) continue;
-                        if (const auto* t = walk(dc)) return t;
-                    }
-                }
-            }
-        }
-        for (const auto& c : doc.children(node_index(doc, nd))) {
-            if (c.dead) continue;
-            if (const auto* t = walk(c)) return t;
-        }
-        return nullptr;
-    };
-    return walk(root);
+    const TextureAttrs* texture = nullptr;
+    walk_drawn(doc, root, [&](const Node& n) {
+        if (n.type != NodeType::Def) return false;
+        const auto& da = std::get<DefAttrs>(n.attrs);
+        if (!da.texture.empty()) texture = &da.texture;
+        return texture != nullptr;
+    });
+    return texture;
 }
 
 // Decode a resolved TextureAttrs into the renderer-facing PartTexture.
@@ -1822,14 +2494,14 @@ std::optional<PartTexture> resolve_part_texture(const Document& doc,
                                                 const Node& part_node,
                                                 const TextureAttrs& t,
                                                 const FlatMesh& mesh,
-                                                std::vector<FlatEvalError>& warnings)
+                                                Diagnostics& warnings)
 {
     if (t.data.empty()) {
         warnings.push_back({
             t.src.empty()
                 ? "texture: no image — set `texture-data` (base64 image)"
                   " or a `texture` path the bundler can resolve"
-                : "texture: `texture=\"" + t.src + "\"` was not embedded;"
+                : "texture: `texture=\"" + shown(t.src) + "\"` was not embedded;"
                   " compile the document so the bundler inlines the file",
             part_node.source });
         return std::nullopt;
@@ -1838,7 +2510,7 @@ std::optional<PartTexture> resolve_part_texture(const Document& doc,
         warnings.push_back({
             t.type.empty()
                 ? std::string("texture: `texture-data` has no `texture-type`")
-                : "texture: unsupported `texture-type` `" + t.type +
+                : "texture: unsupported `texture-type` `" + shown(t.type) +
                   "` (image/png or image/jpeg)",
             part_node.source });
         return std::nullopt;
@@ -1859,8 +2531,8 @@ std::optional<PartTexture> resolve_part_texture(const Document& doc,
         if (!(scale > 0)) {
             warnings.push_back({
                 "texture: `texture-scale` must be positive (got `" +
-                t.scale_expr + "`); using the part's extent instead",
-                part_node.source });
+                shown(t.scale_expr) + "`); using the part's extent instead",
+                part_node.source, /*advisory=*/true });
             scale = 0;
         }
     }
@@ -1882,7 +2554,7 @@ std::optional<PartTexture> resolve_part_texture(const Document& doc,
 }
 
 void collect_parts(const Document& doc, FlatEvalResult& out,
-                    FlatMeshCache* cache)
+                    Diagnostics& warnings, FlatMeshCache* cache)
 {
     for (const auto& n : doc.nodes) {
         if (n.dead) continue;
@@ -1904,16 +2576,31 @@ void collect_parts(const Document& doc, FlatEvalResult& out,
         if (color.empty()) {
             color = first_descendant_fill(doc, n);
         }
+        const auto warnings_before = warnings.reports();
         FlatEvalResult::Part part{ pa.name, color,
-                                   eval_part(doc, n, out.warnings, cache),
+                                   eval_part(doc, n, warnings, cache),
                                    std::nullopt };
+        // An empty result without a word is the hardest mistake to find.
+        if (part.mesh.vertices.empty() &&
+            warnings.reports() == warnings_before) {
+            for (const auto& child : doc.children(node_index(doc, n))) {
+                if (child.dead || child.type == NodeType::Param ||
+                    child.type == NodeType::Port) {
+                    continue;
+                }
+                warnings.push_back({
+                    "part `" + shown(pa.name) + "` is empty: its shapes have no"
+                    " size, or nothing is left after cutting", n.source });
+                break;
+            }
+        }
         // Texture resolution order mirrors colour: the part's own
         // `texture`, else the one carried by an instanced def.
         const TextureAttrs* tex = pa.texture.empty()
             ? first_descendant_def_texture(doc, n) : &pa.texture;
         if (tex) {
             part.texture = resolve_part_texture(doc, n, *tex, part.mesh,
-                                                out.warnings);
+                                                warnings);
         }
         out.parts.push_back(std::move(part));
     }
@@ -1921,51 +2608,38 @@ void collect_parts(const Document& doc, FlatEvalResult& out,
 
 }  // namespace
 
-// Promote any warning whose payload signals a documented HARD error
-// (today: arithmetic division/modulo by zero) into the result's
-// errors channel. The recursive evaluator threads only a warnings
-// channel; keeping that signature unchanged but reclassifying after
-// the fact gives us the spec-promised behaviour without rewriting
-// every recursive function. The message prefixes match the ones
-// thrown by src/cadml/src/expression.cpp.
-void promote_fatal_eval_warnings(FlatEvalResult& result) {
-    static const char* const kFatalSubstrings[] = {
-        "division by zero in expression",
-        "modulo by zero in expression",
-    };
-    std::vector<FlatEvalError> survivors;
-    survivors.reserve(result.warnings.size());
-    for (auto& w : result.warnings) {
-        bool fatal = false;
-        for (const char* needle : kFatalSubstrings) {
-            if (w.message.find(needle) != std::string::npos) {
-                fatal = true;
-                break;
-            }
-        }
-        if (fatal) result.errors.push_back(std::move(w));
-        else       survivors.push_back(std::move(w));
-    }
-    result.warnings = std::move(survivors);
-}
-
 FlatEvalResult evaluate_flat(const Document& doc, const EvalOptions& opts) {
     FlatEvalResult result;
 
     validate_boundary(doc, result.errors);
     if (!result.ok()) return result;
 
-    collect_parts(doc, result, opts.cache);
+    Diagnostics warnings(doc);
+    g_run = {};
+    g_run.limits = opts.limits;
+    g_run.cancel = opts.cancel;
+    if (opts.cache) FlatMeshCacheAccess::begin(*opts.cache, doc);
+    try {
+        collect_parts(doc, result, warnings, opts.cache);
 
-    // Per-node world transforms — populated by re-walking the doc
-    // with the same parse + substitute logic the eval recursion
-    // uses. Independent pass keeps the eval recursion uncluttered.
-    result.node_world_transforms =
-        accumulated_transforms(doc, result.warnings);
+        // Per-node world transforms — populated by re-walking the doc
+        // with the same parse + substitute logic the eval recursion
+        // uses. Independent pass keeps the eval recursion uncluttered.
+        result.node_world_transforms = accumulated_transforms(doc, warnings);
+    } catch (const LimitExceeded& limit) {
+        result.parts.clear();
+        result.errors.push_back(limit.error);
+    } catch (const std::bad_alloc&) {
+        result.parts.clear();
+        result.errors.push_back({
+            "this document needs more memory than there is", {} });
+    } catch (const std::length_error&) {
+        result.parts.clear();
+        result.errors.push_back({
+            "this document needs more memory than there is", {} });
+    }
 
-    // Reclassify fatal-class warnings (div-by-zero etc.) into errors.
-    promote_fatal_eval_warnings(result);
-
+    warnings.take(result.errors, result.warnings);
     return result;
 }
 
@@ -1977,7 +2651,7 @@ void walk_part_for_transforms(const Document& doc,
                                 std::uint32_t part_root,
                                 Mat4 root_world,
                                 std::unordered_map<std::uint32_t, Mat4>& out,
-                                std::vector<FlatEvalError>& warnings)
+                                Diagnostics& warnings)
 {
     if (part_root == NO_NODE || part_root >= doc.nodes.size()) return;
     const auto& part = doc.nodes[part_root];
@@ -1999,8 +2673,8 @@ void walk_part_for_transforms(const Document& doc,
                 // eval_instance so the world-transform walk's
                 // unbound params get a user-visible explanation.
                 warnings.push_back({
-                    "param `" + pa.name +
-                    "` default expression `" + pa.value_expr +
+                    "param `" + shown(pa.name) +
+                    "` default expression `" + shown(pa.value_expr) +
                     "` failed: " + errs.front().message,
                     cn.source });
             }
@@ -2038,11 +2712,9 @@ void walk_part_for_transforms(const Document& doc,
         }
     }
 }
-}  // namespace
 
 std::unordered_map<std::uint32_t, Mat4>
-accumulated_transforms(const Document& doc,
-                        std::vector<FlatEvalError>& warnings) {
+accumulated_transforms(const Document& doc, Diagnostics& warnings) {
     std::unordered_map<std::uint32_t, Mat4> out;
     // Each Part / Def is its own param scope. Walk every reachable
     // Part or Def root and accumulate transforms from there. Other
@@ -2063,6 +2735,16 @@ accumulated_transforms(const Document& doc,
             out[i] = Mat4::identity();
         }
     }
+    return out;
+}
+}  // namespace
+
+std::unordered_map<std::uint32_t, Mat4>
+accumulated_transforms(const Document& doc,
+                        std::vector<FlatEvalError>& warnings) {
+    Diagnostics found(doc);
+    auto out = accumulated_transforms(doc, found);
+    found.take(warnings, warnings);
     return out;
 }
 

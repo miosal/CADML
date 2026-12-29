@@ -59,10 +59,6 @@ FetchContent_Declare(lua
 
 
 # Header-only libs — fetched without invoking their CMake build.
-FetchContent_Declare(sol2
-    GIT_REPOSITORY https://github.com/ThePhD/sol2.git
-    GIT_TAG v3.5.0
-    SOURCE_SUBDIR ${_CADML_HEADER_ONLY_SUBDIR})
 FetchContent_Declare(rapidjson
     GIT_REPOSITORY https://github.com/Tencent/rapidjson.git
     GIT_TAG 24b5e7a8b27f42fa16b96fc70aade9106cf7102f
@@ -73,19 +69,29 @@ FetchContent_Declare(picosha2
     SOURCE_SUBDIR ${_CADML_HEADER_ONLY_SUBDIR})
 
 FetchContent_MakeAvailable(manifold pugixml clipper2 miniz lua
-                            sol2 rapidjson picosha2)
+                            rapidjson picosha2)
 
 # ── Lua: build the library objects (everything except the lua/luac mains).
+# metered_lua.c includes the sources whose loops count against a script's
+# limits, seeded_lstate.c the one that seeds its hashes; the rest compile
+# as they are.
 file(GLOB _CADML_LUA_SRC ${lua_SOURCE_DIR}/src/*.c)
 list(REMOVE_ITEM _CADML_LUA_SRC
     ${lua_SOURCE_DIR}/src/lua.c
     ${lua_SOURCE_DIR}/src/luac.c)
-add_library(cadml_lua_static STATIC ${_CADML_LUA_SRC})
-target_include_directories(cadml_lua_static PUBLIC ${lua_SOURCE_DIR}/src)
-
-# The C Lua tarball ships no lua.hpp (that C++ wrapper is a packager
-# addition); sol2 includes <lua.hpp>. Generate a clean one that binds to
-# the FetchContent Lua C headers.
+foreach(_CADML_LUA_FILE lapi lbaselib lcode ldebug ldo lfunc lgc lobject
+                        lparser lstate lstring lstrlib ltable ltablib ltm lvm)
+    list(REMOVE_ITEM _CADML_LUA_SRC ${lua_SOURCE_DIR}/src/${_CADML_LUA_FILE}.c)
+endforeach()
+set(_CADML_LUA_METER ${CMAKE_CURRENT_LIST_DIR}/../src/cadml/lua)
+add_library(cadml_lua_static STATIC ${_CADML_LUA_SRC}
+    ${_CADML_LUA_METER}/metered_lua.c
+    ${_CADML_LUA_METER}/seeded_lstate.c)
+target_include_directories(cadml_lua_static PUBLIC
+    ${lua_SOURCE_DIR}/src
+    ${_CADML_LUA_METER})
+# The Lua tarball ships no lua.hpp (a packager's addition): the C headers
+# for C++.
 set(_CADML_LUA_HPP_DIR ${CMAKE_BINARY_DIR}/lua_compat)
 file(WRITE ${_CADML_LUA_HPP_DIR}/lua.hpp
 "// Generated: C++ include wrapper for the FetchContent Lua C headers.\n"
@@ -106,11 +112,6 @@ target_link_libraries(Lua::Lua INTERFACE cadml_lua_static)
 target_include_directories(Lua::Lua INTERFACE
     ${lua_SOURCE_DIR}/src
     ${_CADML_LUA_HPP_DIR})
-
-# sol2::sol2 — header-only binding; pull in Lua so consumers get <lua.hpp>.
-add_library(sol2::sol2 INTERFACE IMPORTED)
-target_include_directories(sol2::sol2 INTERFACE ${sol2_SOURCE_DIR}/include)
-target_link_libraries(sol2::sol2 INTERFACE Lua::Lua)
 
 # rapidjson — header-only. (Name left un-namespaced to match the existing
 # `if(TARGET rapidjson)` checks in the LSP / engine CMake.)

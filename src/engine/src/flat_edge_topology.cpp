@@ -185,7 +185,7 @@ EdgeTopology build_edge_topology(const FlatMesh& mesh) {
     return topo;
 }
 
-// ─── Tier 1 predicate ─────────────────────────────────────────────────
+// ─── Edges that can be beveled ───────────────────────────────────────
 
 namespace {
 
@@ -194,39 +194,36 @@ namespace {
 
 }  // namespace
 
-Tier1Result tier1_check(const FlatMesh& mesh,
+BevelCheck check_bevel(const FlatMesh& mesh,
                           const EdgeTopology& topo,
                           const std::vector<std::uint32_t>& selected_edges)
 {
     auto fail = [](std::string msg) {
-        return Tier1Result{ /*ok=*/false, std::move(msg) };
+        return BevelCheck{ /*ok=*/false, std::move(msg) };
     };
-    auto edge_label = [](std::uint32_t idx, const EdgeInfo& e) {
+    auto from_to = [&](const EdgeInfo& e) {
+        const auto& a = mesh.vertices[e.key.v0];
+        const auto& b = mesh.vertices[e.key.v1];
         std::ostringstream os;
-        os << "edge " << idx << " (verts " << e.key.v0 << "-" << e.key.v1 << ")";
+        os << "from (" << a.x << ", " << a.y << ", " << a.z << ") to (" << b.x
+           << ", " << b.y << ", " << b.z << ")";
         return os.str();
     };
 
-    // Whole-mesh check: Tier 1 modifiers don't handle concave geometry
+    // Whole-mesh check: a bevel can't handle concave geometry
     // ANYWHERE in the input, even on edges that aren't selected. The
     // per-edge adjacency check below only sees triangles immediately
     // touching a selected edge — a concave edge in the same coplanar
     // FACE region but on the far side wouldn't be caught locally.
-    //
-    // Per the plan's "Composition over generality" philosophy
-    // (decompose concave shapes across files), reject the input
-    // outright when any concave edge is present.
     for (std::uint32_t i = 0; i < topo.edges.size(); ++i) {
         if (topo.edges[i].classification == EdgeClass::Concave) {
-            return fail("input mesh has a concave edge (verts "
-                + std::to_string(topo.edges[i].key.v0) + "-"
-                + std::to_string(topo.edges[i].key.v1)
-                + ") — Tier 1 modifiers require fully convex inputs;"
-                " split the shape across files and assemble");
+            return fail("the shape has an inside corner, " +
+                        from_to(topo.edges[i]) + ", and only shapes without"
+                        " one can be worked on; do it to each piece before"
+                        " joining them");
         }
         if (topo.edges[i].classification == EdgeClass::NonManifold) {
-            return fail("input mesh has a non-manifold edge — "
-                "Tier 1 modifiers require manifold inputs");
+            return fail("the shape is not a closed solid");
         }
     }
 
@@ -236,8 +233,8 @@ Tier1Result tier1_check(const FlatMesh& mesh,
         }
         const auto& sel = topo.edges[edge_idx];
         if (sel.classification != EdgeClass::Convex) {
-            return fail(edge_label(edge_idx, sel) +
-                          ": selected edge must be convex");
+            return fail("the edge " + from_to(sel) +
+                          " is not an outside edge");
         }
 
         // For each adjacent triangle, walk its 3 edges and confirm
@@ -255,16 +252,16 @@ Tier1Result tier1_check(const FlatMesh& mesh,
                     case EdgeClass::Boundary:
                         continue;                      // OK
                     case EdgeClass::Concave:
-                        return fail(edge_label(edge_idx, sel) +
-                                      ": adjacent triangle has a concave edge");
+                        return fail("the edge " + from_to(sel) +
+                                      " lies beside an inside corner");
                     case EdgeClass::NonManifold:
-                        return fail(edge_label(edge_idx, sel) +
-                                      ": adjacent triangle has a non-manifold edge");
+                        return fail("the edge " + from_to(sel) +
+                                      " lies beside one where the shape is not closed");
                     case EdgeClass::Convex:
                         if (other.dihedral_rad >= kSharpDihedral) {
-                            return fail(edge_label(edge_idx, sel) +
-                                ": adjacent triangle has a near-flat convex"
-                                " edge (suspected curve approximation)");
+                            return fail("the edge " + from_to(sel) +
+                                " borders a curved face; only edges between"
+                                " flat faces can be worked on");
                         }
                         // sharp corner — OK
                         break;
@@ -273,7 +270,6 @@ Tier1Result tier1_check(const FlatMesh& mesh,
         }
     }
 
-    (void)mesh;     // currently unused; reserved for future face-area / area-check
     return { /*ok=*/true, {} };
 }
 

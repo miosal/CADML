@@ -3,8 +3,10 @@
 
 #pragma once
 
+#include <cadml/constants.hpp>
 #include <cadml/types.hpp>     // libcadml — Document, Node, Vec3, SourceRange
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -34,6 +36,9 @@ struct FlatMesh {
 struct FlatEvalError {
     std::string message;
     SourceRange source;
+    // The geometry is as the author asked and this is only a hint. Every
+    // other warning is an error in a document that declares 0.4 or later.
+    bool        advisory = false;
 };
 
 // Mesh cache keyed on (def-name, resolved-overrides). When the same
@@ -42,13 +47,14 @@ struct FlatEvalError {
 //
 // Caller-managed: construct, pass to one or more evaluate_flat calls
 // via EvalOptions. Within a single call the cache deduplicates
-// repeated instances; across calls (e.g., a viewer re-rendering on
-// param change) it survives and amortizes def evaluation.
+// repeated instances; across calls it serves a document that has not
+// changed (the same parts exported again, or measured after drawing).
 //
-// **Document-scoped**: the cached FlatMesh's `triangle_node` values
-// are doc.nodes indices. Sharing one cache across DIFFERENT documents
-// would carry over indices that don't make sense in the new doc.
-// Each Document should have its own FlatMeshCache.
+// **Document-scoped**: an entry is good for the document it was made
+// from. evaluate_flat empties the cache when it is given a document
+// whose text differs from the last one, so an edit never brings back an
+// old mesh. A def that reported anything is not kept, so a hit never
+// hides a diagnostic.
 //
 // **Single-threaded**: no internal synchronization. `evaluate_flat`
 // is single-threaded; a parallel evaluator would need either external
@@ -88,9 +94,33 @@ private:
     friend class FlatMeshCacheAccess;   // internal-only handle
 };
 
+// The limits of one evaluation. Going over any of them ends it with one
+// error and no parts, whatever the document's spec version. The defaults
+// keep an evaluation of a small file within about 2 GB; a host with less
+// memory or stack lowers them.
+struct EvalLimits {
+    // Triangles of all the solids that are made. A solid counts once, however
+    // many groups, defs and loops it stands in; a boolean makes a new one.
+    std::size_t max_triangles        = kMaxEvalTriangles;
+    // Solids given to union, difference, intersect and hull, all together.
+    std::size_t max_boolean_operands = kMaxBooleanOperands;
+    // Points of all the outlines of one <path>.
+    std::size_t max_profile_points   = kMaxProfilePoints;
+    // Elements inside each other, counting those of every def on the way.
+    int         max_depth            = kMaxEvalDepth;
+};
+
 struct EvalOptions {
     // Optional caller-supplied cache. Nullptr disables caching.
     FlatMeshCache* cache = nullptr;
+
+    EvalLimits limits;
+
+    // Set from another thread to end the evaluation with an error. It is
+    // read between elements; one boolean operation of the kernel cannot be
+    // interrupted, so an evaluation that must end at once has to run where
+    // it can be killed (a worker, a child process).
+    const std::atomic<bool>* cancel = nullptr;
 };
 
 // A part's surface texture as delivered to a renderer (spec 0.3, §5.1).
@@ -152,6 +182,14 @@ struct [[nodiscard]] FlatEvalResult {
 // The document must be the output of `cadml::compile::compile_*`
 // (i.e., post-bundler) or hand-authored .fcadml. Authoring constructs
 // trigger a hard error.
+//
+// A document that goes over a limit of `opts.limits`, or needs more
+// memory than there is, gives one error and no parts, whatever its spec
+// version; so does one that is cancelled. An element that reports an error
+// adds no solid to its part. What is an error follows the version of the
+// file the element is in: a file that declares 0.3 keeps its warnings when
+// a 0.4 file imports it. Only the first kMaxDiagnostics different diagnostics are
+// listed; a last one counts the rest.
 [[nodiscard]] FlatEvalResult evaluate_flat(const Document& doc,
                               const EvalOptions& opts = {});
 

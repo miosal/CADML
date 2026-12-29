@@ -1,6 +1,6 @@
-version 0.3
+version 0.4
 units mm
-description "Showcase for the <path> tessellator (M/L/Z): four parts laid out along x demonstrate non-rectangular profiles authored as closed polylines — a hex bolt head, a trapezoidal fork plate, an arrow, and a five-pointed star."
+description "Showcase for the <path> tessellator (M/L/Z): five parts laid out along x demonstrate non-rectangular profiles authored as closed polylines: a hex bolt head, a trapezoidal fork plate, an arrow, a five-pointed star, and a link plate whose two holes are sub-paths."
 
 param hex-r   = 12
 param hex-h   = 8
@@ -18,7 +18,7 @@ param spacing = 50
   </group>
 </part>
 
-<!-- Trapezoidal fork plate (the rolling-gate fork-L/R that v0.1 had to box-approximate). -->
+<!-- Trapezoidal fork plate. -->
 <part name="fork-trap" color="Orange">
   <group transform="translate({spacing}, 0, 0)">
     <extrude height="{plate-h}">
@@ -43,6 +43,18 @@ param spacing = 50
   <group transform="translate({spacing * 3}, 0, 0)">
     <extrude height="{plate-h}">
       <path d="M 0,20 l -4.7,-13.5 -14.3,-0.3 11.4,-8.7 -4.2,-13.7 11.8,8.2 11.8,-8.2 -4.2,13.7 11.4,8.7 -14.3,0.3 z"/>
+    </extrude>
+  </group>
+</part>
+
+<!-- Link plate: three sub-paths in one <path>. An outline inside
+     another is a hole in it, whichever way it is drawn. -->
+<part name="link-plate" color="green">
+  <group transform="translate({spacing * 4}, 0, 0)">
+    <extrude height="{plate-h}">
+      <path d="M -20,-8 L 20,-8 20,8 -20,8 Z
+               M -16,-4 l 8,0 0,8 -8,0 Z
+               M 8,-4 l 8,0 0,8 -8,0 Z"/>
     </extrude>
   </group>
 </part>

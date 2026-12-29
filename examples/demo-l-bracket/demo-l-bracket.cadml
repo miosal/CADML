@@ -1,6 +1,6 @@
-version 0.3
+version 0.4
 units mm
-description "L-bracket extrude — a minimal test of <extrude> over a non-convex (L-shaped) profile traced with a closed <path>. The top and bottom caps are tessellated from the same six-vertex polygon that defines the side walls."
+description "L-bracket: one <extrude> of an L-shaped profile drawn with a closed <path> of six points."
 
 <part name="l-bracket" color="red">
   <extrude height="7">

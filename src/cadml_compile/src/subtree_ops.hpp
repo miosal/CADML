@@ -33,15 +33,19 @@ std::uint32_t clone_subtree(Document& doc, std::uint32_t root_idx,
 // identifier — `var` does not match inside `var-suffix` or `prefix-var`.
 //
 // Used for textual substitution of loop variables in attribute values.
+// `operand`, if given, is what goes inside a larger expression: a value
+// `{a - b}` stands there as `(a - b)`.
 std::string substitute_var_in_string(std::string_view s,
                                       std::string_view var,
-                                      std::string_view value);
+                                      std::string_view value,
+                                      std::string_view operand = {});
 
 // Walk every string attribute of every node in the subtree rooted at
 // `root_idx` and apply substitute_var_in_string. Mutates `doc` in place.
 void substitute_var_in_subtree(Document& doc, std::uint32_t root_idx,
                                 std::string_view var,
-                                std::string_view value);
+                                std::string_view value,
+                                std::string_view operand = {});
 
 // Remove `node_idx` from its parent's children list (or from the
 // top-level sibling chain if parent == NO_NODE). The node's storage in

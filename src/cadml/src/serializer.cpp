@@ -3,6 +3,8 @@
 
 #include <cadml/serializer.hpp>
 
+#include <cadml/text.hpp>
+
 #include <algorithm>
 #include <cstdio>
 #include <ostream>
@@ -16,17 +18,37 @@ namespace cadml {
 
 namespace {
 
+// The text of an imported .lua file, shown as the call that binds its
+// exports to the import's name. Compiled text is not run, so this is for
+// a reader; the long brackets are ones the file does not close.
+std::string as_module_call(const ScriptAttrs& script) {
+    std::string level;
+    while (script.source.find("]" + level + "]") != std::string::npos) {
+        level += '=';
+    }
+    return "cadml.module(\"" + script.module + "\", [" + level + "[\n" +
+           script.source + "\n]" + level + "])\n";
+}
+
 // ─── XML attribute escaping ──────────────────────────────────────────
 
+// Control characters are not written: XML forbids most of them, and a
+// value a script returned must not carry them into the output. Line
+// breaks and tabs are written as references, or a reader would turn them
+// into spaces.
 std::string xml_escape_attr(std::string_view value) {
+    const std::string clean = without_control_characters(value);
     std::string out;
-    out.reserve(value.size() + 8);
-    for (char ch : value) {
+    out.reserve(clean.size() + 8);
+    for (char ch : clean) {
         switch (ch) {
             case '&':  out += "&amp;";  break;
             case '<':  out += "&lt;";   break;
             case '>':  out += "&gt;";   break;
             case '"':  out += "&quot;"; break;
+            case '\t': out += "&#9;";   break;
+            case '\n': out += "&#10;";  break;
+            case '\r': out += "&#13;";  break;
             default:   out.push_back(ch);
         }
     }
@@ -68,9 +90,10 @@ void indent_to(std::ostream& os, int depth, const std::string& unit) {
 // or unescaped `"` would either terminate the directive early or
 // inject body XML.
 std::string frontmatter_escape(std::string_view s) {
+    const std::string clean = without_control_characters(s);
     std::string out;
-    out.reserve(s.size());
-    for (char c : s) {
+    out.reserve(clean.size());
+    for (char c : clean) {
         switch (c) {
             case '"':  out += "\\\""; break;
             case '\\': out += "\\\\"; break;
@@ -99,6 +122,7 @@ bool is_safe_frontmatter_token(std::string_view s) {
 void emit_frontmatter(std::ostream& os, const Document& doc, bool flat_form) {
     // Settings (always).
     os << "version " << frontmatter_escape(doc.meta.version) << "\n";
+    if (doc.meta.compiled) os << "compiled\n";
     if (doc.meta.units != "mm")
         os << "units " << frontmatter_escape(doc.meta.units) << "\n";
     if (!doc.meta.description.empty()) {
@@ -189,7 +213,11 @@ void emit_sources_table(std::ostream& os, const Document& doc,
         os << "<source id=\"" << sf.id
            << "\" path=\"" << xml_escape_attr(sf.path) << "\"";
         if (!sf.hash.empty()) {
-            os << " hash=\"" << sf.hash << "\"";
+            os << " hash=\"" << xml_escape_attr(sf.hash) << "\"";
+        }
+        // The file's own version decides what is an error in it.
+        if (!sf.version.empty() && sf.version != doc.meta.version) {
+            os << " version=\"" << xml_escape_attr(sf.version) << "\"";
         }
         os << "/>\n";
     }
@@ -349,6 +377,7 @@ void emit_attrs(std::ostream& os, const Node& n) {
             os << " id=\"" << a.id << '"';
             emit_attr(os, "path", a.path);
             emit_attr(os, "hash", a.hash);
+            emit_attr(os, "version", a.version);
         } else if constexpr (std::is_same_v<A, InstanceAttrs>) {
             // Reserved structural attrs first.
             emit_attr(os, "id",   a.id);
@@ -406,7 +435,9 @@ void emit_node(std::ostream& os, const Document& doc, std::uint32_t idx,
         // would terminate the CDATA early, producing malformed XML
         // that a re-parse would either reject or — worse — silently
         // accept with the trailing content as element body.
-        std::string_view src(sa.source);
+        const std::string clean = without_control_characters(
+            sa.module.empty() ? sa.source : as_module_call(sa));
+        std::string_view src(clean);
         os << "><![CDATA[";
         std::size_t i = 0;
         while (i < src.size()) {

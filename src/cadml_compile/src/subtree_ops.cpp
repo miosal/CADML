@@ -31,14 +31,17 @@ bool is_id_cont(char ch)  {
 
 // Substitute `s` field by walking the variant alternative.
 template <typename A>
-void substitute_in_attrs_impl(A& a, std::string_view var, std::string_view value);
+void substitute_in_attrs_impl(A& a, std::string_view var,
+                              std::string_view value, std::string_view operand);
 
 // Convenience wrapper: dispatch on variant.
 void substitute_in_attrs(NodeAttrs& attrs,
                           std::string_view var,
-                          std::string_view value) {
-    std::visit([&](auto& a) { substitute_in_attrs_impl(a, var, value); },
-                attrs);
+                          std::string_view value,
+                          std::string_view operand) {
+    std::visit([&](auto& a) {
+        substitute_in_attrs_impl(a, var, value, operand);
+    }, attrs);
 }
 
 }  // namespace
@@ -129,7 +132,8 @@ std::uint32_t clone_subtree(Document& doc, std::uint32_t root_idx,
 //     → `value` with braces stripped. Lets string values flow into
 //     literal text contexts like `id="bolt-{c}"` → `id="bolt-nw"`.
 //   * `{var + ...}` (variable is part of a larger expression) →
-//     `{value + ...}` — braces preserved, identifier replaced inline.
+//     `{value + ...}` — braces preserved, identifier replaced inline
+//     (by `operand`, where that differs from the value).
 //   * `var` outside braces → unchanged (CADML expressions live inside
 //     braces; bare identifiers in attribute values are literal text).
 
@@ -166,7 +170,9 @@ std::string substitute_inside_braces(std::string_view inner,
 
 std::string substitute_var_in_string(std::string_view s,
                                       std::string_view var,
-                                      std::string_view value) {
+                                      std::string_view value,
+                                      std::string_view operand) {
+    if (operand.empty()) operand = value;
     if (var.empty() || s.empty()) return std::string(s);
 
     std::string out;
@@ -192,7 +198,7 @@ std::string substitute_var_in_string(std::string_view s,
             } else {
                 // Identifier-aware substitution inside the brace.
                 out.push_back('{');
-                out.append(substitute_inside_braces(inner, var, value));
+                out.append(substitute_inside_braces(inner, var, operand));
                 out.push_back('}');
             }
             i = end + 1;
@@ -209,15 +215,18 @@ std::string substitute_var_in_string(std::string_view s,
 namespace {
 
 #define SUBST_FIELD(a, field) \
-    a.field = substitute_var_in_string(a.field, var, value)
+    a.field = substitute_var_in_string(a.field, var, value, operand)
 
 template <typename A>
-void substitute_in_attrs_impl(A& a, std::string_view var, std::string_view value) {
+void substitute_in_attrs_impl(A& a, std::string_view var,
+                              std::string_view value, std::string_view operand) {
     if constexpr (std::is_same_v<A, PartAttrs>) {
         SUBST_FIELD(a, name);
         SUBST_FIELD(a, color);
+        SUBST_FIELD(a, texture.scale_expr);
     } else if constexpr (std::is_same_v<A, DefAttrs>) {
         SUBST_FIELD(a, name);
+        SUBST_FIELD(a, texture.scale_expr);
     } else if constexpr (std::is_same_v<A, AssemblyAttrs>) {
         SUBST_FIELD(a, name);
     } else if constexpr (std::is_same_v<A, ConnectAttrs>) {
@@ -245,6 +254,7 @@ void substitute_in_attrs_impl(A& a, std::string_view var, std::string_view value
         SUBST_FIELD(a, cx_expr);
         SUBST_FIELD(a, cy_expr);
         SUBST_FIELD(a, r_expr);
+        SUBST_FIELD(a, segments_expr);
     } else if constexpr (std::is_same_v<A, RectAttrs>) {
         SUBST_FIELD(a, x_expr);
         SUBST_FIELD(a, y_expr);
@@ -308,17 +318,17 @@ void substitute_in_attrs_impl(A& a, std::string_view var, std::string_view value
         SUBST_FIELD(a, at);
         SUBST_FIELD(a, port);
         for (auto& [k, v] : a.param_overrides) {
-            v = substitute_var_in_string(v, var, value);
+            v = substitute_var_in_string(v, var, value, operand);
         }
     } else if constexpr (std::is_same_v<A, UnknownAttrs>) {
         for (auto& [k, v] : a.raw_attrs) {
-            v = substitute_var_in_string(v, var, value);
+            v = substitute_var_in_string(v, var, value, operand);
         }
     }
     // SweepAttrs / LoftAttrs / UnionAttrs / DifferenceAttrs /
     // IntersectAttrs / HullAttrs / SvgAttrs / SourcesAttrs have no
     // string fields.
-    (void)var; (void)value;
+    (void)var; (void)value; (void)operand;
 }
 
 #undef SUBST_FIELD
@@ -327,11 +337,21 @@ void substitute_in_attrs_impl(A& a, std::string_view var, std::string_view value
 
 void substitute_var_in_subtree(Document& doc, std::uint32_t root_idx,
                                 std::string_view var,
-                                std::string_view value) {
+                                std::string_view value,
+                                std::string_view operand) {
     if (root_idx == NO_NODE) return;
-    const auto indices = collect_subtree(doc, root_idx);
-    for (auto idx : indices) {
-        substitute_in_attrs(doc.nodes[idx].attrs, var, value);
+    std::vector<std::uint32_t> todo{ root_idx };
+    while (!todo.empty()) {
+        const auto idx = todo.back();
+        todo.pop_back();
+        substitute_in_attrs(doc.nodes[idx].attrs, var, value, operand);
+        // An inner loop over a variable of the same name hides this one.
+        if (idx != root_idx && doc.nodes[idx].type == NodeType::For &&
+            std::get<ForAttrs>(doc.nodes[idx].attrs).var == var) continue;
+        for (auto c = doc.nodes[idx].first_child; c != NO_NODE;
+             c = doc.nodes[c].next_sibling) {
+            todo.push_back(c);
+        }
     }
 }
 

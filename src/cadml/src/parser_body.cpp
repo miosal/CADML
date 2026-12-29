@@ -3,6 +3,11 @@
 
 #include <cadml/parser.hpp>
 
+#include <cadml/expression.hpp>
+#include <cadml/text.hpp>
+
+#include "parser_checks.hpp"
+
 #include <pugixml.hpp>
 
 #include <algorithm>
@@ -14,6 +19,7 @@
 #include <fstream>
 #include <ios>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -184,7 +190,14 @@ NodeAttrs build_group_attrs(const pugi::xml_node& n) {
 NodeAttrs build_script_attrs(const pugi::xml_node& n) {
     ScriptAttrs a;
     a.lang   = attr_or(n, "lang", "lua");
-    a.source = n.text().get();
+    // A script holding `]]>` is written as several CDATA sections.
+    for (auto child = n.first_child(); child; child = child.next_sibling()) {
+        if (child.type() == pugi::node_pcdata ||
+            child.type() == pugi::node_cdata) {
+            a.source += child.value();
+        }
+    }
+    a.source = without_control_characters(a.source);
     return a;
 }
 
@@ -273,24 +286,13 @@ NodeAttrs build_helix_attrs(const pugi::xml_node& n) {
     return a;
 }
 
-NodeAttrs build_stl_attrs(const pugi::xml_node& n) {
+NodeAttrs build_stl_attrs(const pugi::xml_node& n, bool compiled) {
     StlAttrs a;
-    a.src      = attr(n, "src");
+    // In compiler output the mesh is in `data`, and `src` is the position
+    // in the source that every element carries, not a file to read.
+    if (!compiled) a.src = attr(n, "src");
     a.data     = attr(n, "data");
     a.encoding = attr_or(n, "encoding", "base64");
-    // `src` on <stl> is overloaded: authoring docs use it for the mesh
-    // file path, while bundled .fcadml docs carry the structural
-    // source-map back-reference ("file:line:col") every flat element
-    // has — the mesh itself was lowered into `data` by then. The range
-    // logic below already honours such a value as a back-reference
-    // (same `>= 2` acceptance); it must then NOT also count as a mesh
-    // path, or every re-parsed flat doc looks like it has two sources.
-    // Mirrors is_reserved_instance_attr, which keeps `src` structural
-    // on instances for the same reason (spec §10.7 idempotence).
-    unsigned file = 0, line = 0, col = 0;
-    if (std::sscanf(a.src.c_str(), "%u:%u:%u", &file, &line, &col) >= 2) {
-        a.src.clear();
-    }
     return a;
 }
 
@@ -372,6 +374,7 @@ NodeAttrs build_source_attrs(const pugi::xml_node& n) {
     a.id   = parse_source_id(attr(n, "id")).value_or(NO_FILE);
     a.path = attr(n, "path");
     a.hash = attr(n, "hash");
+    a.version = attr(n, "version");
     return a;
 }
 
@@ -404,7 +407,7 @@ struct TypedAttrs {
     NodeAttrs attrs;
 };
 
-TypedAttrs classify(const pugi::xml_node& n, SpecVersion spec) {
+TypedAttrs classify(const pugi::xml_node& n, SpecVersion spec, bool compiled) {
     const std::string_view name = n.name();
     const NodeType bt = node_type_from_builtin_name(name, spec);
 
@@ -442,7 +445,7 @@ TypedAttrs classify(const pugi::xml_node& n, SpecVersion spec) {
         case NodeType::Loft:       return { bt, LoftAttrs{} };
         case NodeType::Helix:      return { bt, build_helix_attrs(n) };
 
-        case NodeType::Stl:        return { bt, build_stl_attrs(n) };
+        case NodeType::Stl:        return { bt, build_stl_attrs(n, compiled) };
 
         case NodeType::Union:      return { bt, UnionAttrs{} };
         case NodeType::Difference: return { bt, DifferenceAttrs{} };
@@ -468,7 +471,210 @@ TypedAttrs classify(const pugi::xml_node& n, SpecVersion spec) {
     return { NodeType::Unknown, build_unknown_attrs(n) };
 }
 
+// ─── Attributes each element takes ───────────────────────────────────────
+
+enum class Kind {
+    Text,       // not checked here
+    Number,     // one number: a literal or an expression
+    Numbers,    // a list of them: a vector, a transform
+    PathData,   // text that embeds `{...}` numbers
+    Bool,       // `true` or `false`
+    Name,       // a name the file declares, §2.8
+    Color,
+};
+
+struct Attribute {
+    std::string_view name;
+    Kind             kind = Kind::Text;
+    bool             required = false;
+};
+
+// The one list of what may and what must be written on a built-in
+// element. `src`, and `iteration` on a group, belong to compiler output
+// and are handled apart. An instance takes its def's params instead.
+std::span<const Attribute> attributes_of(NodeType type) {
+    using K = Kind;
+    static constexpr Attribute kPart[] = {
+        {"name", K::Name}, {"color", K::Color}, {"texture"},
+        {"texture-data"}, {"texture-type"}, {"texture-scale", K::Number} };
+    static constexpr Attribute kDef[] = {
+        {"name", K::Name, true}, {"color", K::Color}, {"texture"},
+        {"texture-data"}, {"texture-type"}, {"texture-scale", K::Number} };
+    static constexpr Attribute kAssembly[] = { {"name", K::Name} };
+    static constexpr Attribute kConnect[] = {
+        {"a", K::Text, true}, {"b", K::Text, true},
+        {"allow-interference", K::Bool} };
+    static constexpr Attribute kPort[] = {
+        {"name", K::Name, true}, {"position", K::Numbers, true},
+        {"normal", K::Numbers, true}, {"up", K::Numbers} };
+    static constexpr Attribute kGroup[] = {
+        {"id", K::Name}, {"transform", K::Numbers}, {"color", K::Color} };
+    static constexpr Attribute kScript[] = { {"lang"} };
+    static constexpr Attribute kFor[] = {
+        {"var", K::Name, true}, {"from", K::Number}, {"to", K::Number},
+        {"steps", K::Number}, {"values"} };
+    static constexpr Attribute kCircle[] = {
+        {"cx", K::Number}, {"cy", K::Number}, {"r", K::Number, true},
+        {"segments", K::Number}, {"fill"}, {"stroke"} };
+    static constexpr Attribute kRect[] = {
+        {"x", K::Number}, {"y", K::Number}, {"width", K::Number, true},
+        {"height", K::Number, true}, {"rx", K::Number}, {"ry", K::Number},
+        {"fill"}, {"stroke"} };
+    static constexpr Attribute kPath[] = {
+        {"d", K::PathData, true}, {"fill"}, {"stroke"} };
+    static constexpr Attribute kSketch[] = {
+        {"plane"}, {"origin", K::Numbers}, {"rotation", K::Number},
+        {"normal", K::Numbers} };
+    static constexpr Attribute kExtrude[] = {
+        {"height", K::Number, true}, {"scale", K::Numbers},
+        {"draft", K::Number}, {"symmetric", K::Bool},
+        {"direction", K::Numbers} };
+    static constexpr Attribute kRevolve[] = {
+        {"axis", K::Text, true}, {"angle", K::Number},
+        {"segments", K::Number} };
+    static constexpr Attribute kHelix[] = {
+        {"radius", K::Number, true}, {"pitch", K::Number, true},
+        {"turns", K::Number, true}, {"taper", K::Number}, {"direction"} };
+    static constexpr Attribute kStl[] = { {"src"}, {"data"}, {"encoding"} };
+    static constexpr Attribute kFillet[] = {
+        {"radius", K::Number, true}, {"select"} };
+    static constexpr Attribute kChamfer[] = {
+        {"distance", K::Number, true}, {"angle", K::Number}, {"select"} };
+    static constexpr Attribute kShell[] = {
+        {"thickness", K::Number, true}, {"open"} };
+    static constexpr Attribute kCut[] = {
+        {"face", K::Text, true}, {"type"}, {"angle", K::Number},
+        {"miter", K::Number}, {"bevel", K::Number} };
+    static constexpr Attribute kPattern[] = {
+        {"type", K::Text, true}, {"count", K::Number, true}, {"axis"},
+        {"spacing", K::Number}, {"angle", K::Number} };
+    static constexpr Attribute kParam[] = {
+        {"name", K::Name, true}, {"value", K::Number, true},
+        {"min"}, {"max"} };
+    static constexpr Attribute kSource[] = {
+        {"id", K::Text, true}, {"path"}, {"hash"}, {"version"} };
+
+    switch (type) {
+        case NodeType::Part:     return kPart;
+        case NodeType::Def:      return kDef;
+        case NodeType::Assembly: return kAssembly;
+        case NodeType::Connect:  return kConnect;
+        case NodeType::Port:     return kPort;
+        case NodeType::Group:    return kGroup;
+        case NodeType::Script:   return kScript;
+        case NodeType::For:      return kFor;
+        case NodeType::Circle:   return kCircle;
+        case NodeType::Rect:     return kRect;
+        case NodeType::Path:     return kPath;
+        case NodeType::Sketch:   return kSketch;
+        case NodeType::Extrude:  return kExtrude;
+        case NodeType::Revolve:  return kRevolve;
+        case NodeType::Helix:    return kHelix;
+        case NodeType::Stl:      return kStl;
+        case NodeType::Fillet:   return kFillet;
+        case NodeType::Chamfer:  return kChamfer;
+        case NodeType::Shell:    return kShell;
+        case NodeType::Cut:      return kCut;
+        case NodeType::Pattern:  return kPattern;
+        case NodeType::Param:    return kParam;
+        case NodeType::Source:   return kSource;
+        default:                 return {};
+    }
+}
+
+// A name may be built by a loop: `leg-{i}`. Judge it with each block
+// standing for a digit.
+// Compiled text also names what came from an import as `alias.name`, and
+// the second instance without an id as `name#2`.
+bool is_name_pattern(std::string_view text, bool compiled = false) {
+    if (const auto hash = text.rfind('#');
+        compiled && hash != std::string_view::npos) {
+        const auto count = text.substr(hash + 1);
+        const bool digits = !count.empty() && count.size() <= 9 &&
+            count.find_first_not_of("0123456789") == std::string_view::npos;
+        return digits && is_name_pattern(text.substr(0, hash), true);
+    }
+    if (const auto dot = text.find('.');
+        compiled && dot != std::string_view::npos) {
+        return is_name(text.substr(0, dot)) &&
+               is_name_pattern(text.substr(dot + 1), true);
+    }
+    std::string plain;
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        if (text[i] != '{') { plain += text[i]; continue; }
+        const auto close = text.find('}', i);
+        if (close == std::string_view::npos) return false;
+        plain += '0';
+        i = close;
+    }
+    return is_name(plain);
+}
+
+// The start of `text`, safe to put in a message.
+std::string shown(std::string_view text) {
+    constexpr std::size_t kMost = 40;
+    std::string out = printable(text.substr(0, kMost));
+    if (text.size() > kMost) out += "...";
+    return out;
+}
+
+// `src="file:line:column"`; the column may be left out.
+std::optional<SourceRange> parse_source_ref(std::string_view text) {
+    std::uint32_t part[3] = { 0, 0, 0 };
+    int count = 0;
+    const char* at = text.data();
+    const char* const end = at + text.size();
+    while (count < 3) {
+        const auto [next, ec] = std::from_chars(at, end, part[count]);
+        if (ec != std::errc{}) return std::nullopt;
+        ++count;
+        at = next;
+        if (at == end) break;
+        if (*at != ':' || count == 3) return std::nullopt;
+        ++at;
+    }
+    if (count < 2) return std::nullopt;
+    SourceRange r;
+    r.file   = part[0];
+    r.line   = part[1];
+    r.column = part[2];
+    return r;
+}
+
 // ─── Recursive walker ────────────────────────────────────────────────────
+
+// Elements that hold only what they are built from, and the shapes those
+// are built from.
+bool is_shape(NodeType t) {
+    return t == NodeType::Rect || t == NodeType::Circle || t == NodeType::Path;
+}
+bool takes_a_shape(NodeType t) {
+    return t == NodeType::Extrude || t == NodeType::Revolve ||
+           t == NodeType::Sweep || t == NodeType::Sketch;
+}
+bool holds_nothing(NodeType t) {
+    return is_shape(t) || t == NodeType::Helix || t == NodeType::Stl ||
+           t == NodeType::Port || t == NodeType::Param || t == NodeType::Connect;
+}
+bool is_repeat_or_group(NodeType t) {
+    return t == NodeType::For || t == NodeType::Pattern || t == NodeType::Group;
+}
+
+// Whether something in `n` draws a solid.
+bool holds_a_solid(const pugi::xml_node& n) {
+    std::vector<pugi::xml_node> stack{ n };
+    while (!stack.empty()) {
+        const auto at = stack.back();
+        stack.pop_back();
+        for (auto c = at.first_child(); c; c = c.next_sibling()) {
+            const std::string_view tag = c.name();
+            if (tag == "extrude" || tag == "revolve" || tag == "sweep" ||
+                tag == "loft" || tag == "stl") return true;
+            stack.push_back(c);
+        }
+    }
+    return false;
+}
 
 struct Walker {
     BodyResult&            result;
@@ -477,12 +683,32 @@ struct Walker {
     SourceFileId           file_id;
     SpecVersion            spec;    // declared spec version — selects the
                                     // reserved built-in set (§15.2)
+    bool                   compiled;        // believe `src` and `iteration`
+    std::uint32_t          source_count;    // entries of `<sources>`
+    // Names an expression may use, for the hint about `w-2`.
+    std::unordered_set<std::string> declared;
+    // "<parent index> <port|param> <name>" of what each parent declares.
+    std::unordered_set<std::string> declared_in_parent = {};
 
     // SECURITY: cap XML nesting depth to prevent stack overflow on
     // pathological inputs (e.g. 100k nested `<group>` elements). 256
     // is well above any legitimate authoring depth.
     static constexpr int kMaxDepth = 256;
     int                    depth = 0;
+    // The version of each source of a compiled file.
+    std::vector<SpecVersion> file_specs = {};
+    int                    assembly_depth = 0;
+    // In a <def> of 2D shapes alone, which draws nothing and says so when
+    // something uses it.
+    bool                   in_shape_def = false;
+    // Elements reported as standing where nothing reads them.
+    std::unordered_set<std::uint32_t> misplaced = {};
+
+    static constexpr const char* kNameRule =
+        "a name starts with a lowercase letter and holds only lowercase "
+        "letters, digits and hyphens";
+    static constexpr const char* kSrcIsNotAuthored =
+        ": `src` is written by the compiler and is not read here; remove it";
 
     void push_error(ParseError::Category cat, std::string msg, SourceRange r) {
         ParseError e;
@@ -490,6 +716,332 @@ struct Walker {
         e.message = std::move(msg);
         e.source = r;
         result.errors.push_back(std::move(e));
+    }
+
+    // For what 0.4 made an error; an older file gets a warning.
+    void tighten(ParseError::Category cat, std::string msg, SourceRange r) {
+        ParseError e;
+        e.category = cat;
+        e.message = std::move(msg);
+        e.source = r;
+        (spec_at(r) < kSpecV04 ? result.warnings : result.errors)
+            .push_back(std::move(e));
+    }
+
+    // The version that judges what is written at `r`: in compiler output,
+    // that of the file the element came from.
+    SpecVersion spec_at(SourceRange r) const {
+        return r.file < file_specs.size() ? file_specs[r.file] : spec;
+    }
+
+    // An expression that does not read to its end. A file from before 0.4
+    // keeps what was read of it then; returns true if `a` was cut to that.
+    bool report_expression(pugi::xml_attribute a, const std::string& where,
+                           const ExpressionError& found, bool whole,
+                           SourceRange range) {
+        const std::string& problem = found.message;
+        if (found.kind == ExpressionError::TooDeep) {
+            push_error(ParseError::Expression, where + ": " + problem, range);
+            return false;
+        }
+        const std::string read = spec < kSpecV04
+            ? leading_expression(a.value(), whole) : std::string(a.value());
+        if (read == a.value()) {
+            tighten(ParseError::Expression, where + ": " + problem, range);
+            return false;
+        }
+        tighten(ParseError::Expression,
+                where + ": " + problem + "; read as `" + shown(read) + "`",
+                range);
+        a.set_value(read.c_str());
+        return true;
+    }
+
+    // Check what is written on `xml_node` against attributes_of(). Returns
+    // true if a value was changed, so that the element must be read again.
+    bool check_attributes(const pugi::xml_node& xml_node, NodeType type,
+                          SourceRange range) {
+        bool changed = false;
+        const std::string tag = "<" + std::string(xml_node.name()) + ">";
+        const auto written = [&](const pugi::xml_attribute& a) {
+            return "<" + std::string(xml_node.name()) + " " + a.name() +
+                   "=\"" + shown(a.value()) + "\">";
+        };
+        const auto is_declared = [&](std::string_view name) {
+            return declared.count(std::string(name)) != 0;
+        };
+
+        if (type == NodeType::Instance) {
+            const auto id = xml_node.attribute("id");
+            if (id && !is_name_pattern(id.value(), compiled)) {
+                tighten(ParseError::Schema, written(id) + ": " + kNameRule,
+                        range);
+            }
+            if (xml_node.attribute("src") && !compiled) {
+                tighten(ParseError::Schema, tag + kSrcIsNotAuthored, range);
+            }
+            // Every other attribute passes a number to a param.
+            for (const auto& a : xml_node.attributes()) {
+                const std::string_view name = a.name();
+                if (name == "id" || name == "at" || name == "port" ||
+                    name == "src" || !*a.value()) continue;
+                if (const auto problem = check_expression(a.value(), is_declared)) {
+                    changed |= report_expression(a, written(a), *problem,
+                                                 /*whole=*/true, range);
+                }
+            }
+            return changed;
+        }
+        if (type == NodeType::Unknown) return false;
+
+        const auto allowed = attributes_of(type);
+        for (const auto& a : xml_node.attributes()) {
+            const std::string_view name = a.name();
+            const std::string_view value = a.value();
+            if (name == "iteration" && type == NodeType::Group &&
+                (compiled || spec < kSpecV04)) {
+                continue;       // 0.3 wrote it without marking the file
+            }
+            if (compiled && name == "src") continue;
+            const auto rule = std::find_if(allowed.begin(), allowed.end(),
+                [&](const Attribute& r) { return r.name == name; });
+            if (rule == allowed.end()) {
+                if (name == "src") {
+                    tighten(ParseError::Schema, tag + kSrcIsNotAuthored, range);
+                    continue;
+                }
+                std::string msg = tag + " has no attribute `" + shown(name) + "`";
+                std::vector<std::string_view> names;
+                for (const auto& r : allowed) names.push_back(r.name);
+                if (type == NodeType::Param && name == "default") {
+                    msg += "; the default is written `value`";
+                } else if (const auto closest = nearest_name(name, names);
+                           !closest.empty()) {
+                    msg += "; did you mean `" + std::string(closest) + "`?";
+                } else if (names.empty()) {
+                    msg += "; it takes none";
+                } else {
+                    msg += "; it takes";
+                    for (const auto n : names) msg += " `" + std::string(n) + "`";
+                }
+                tighten(ParseError::Schema, std::move(msg), range);
+                continue;
+            }
+            if (value.empty()) continue;
+            std::optional<std::string> problem;
+            std::optional<ExpressionError> misread;
+            switch (rule->kind) {
+                case Kind::Text:
+                    break;
+                case Kind::Number:
+                    misread = check_expression(value, is_declared);
+                    break;
+                case Kind::Numbers:
+                    misread = check_numbers(value, is_declared);
+                    break;
+                case Kind::PathData:
+                    misread = check_expression_blocks(value, is_declared);
+                    break;
+                case Kind::Bool:
+                    if (value != "true" && value != "false") {
+                        problem = "write `true` or `false`";
+                    }
+                    break;
+                case Kind::Name:
+                    // Not only for authored text: saying `compiled` must
+                    // not let a hand-written file past the rule.
+                    if (!is_name_pattern(value, compiled)) problem = kNameRule;
+                    break;
+                case Kind::Color:
+                    if (!is_color(value) &&
+                        value.find('{') == std::string_view::npos) {
+                        problem = "a colour is `#rgb`, `#rrggbb` or one of " +
+                                  std::string(color_names());
+                    }
+                    break;
+            }
+            if (misread) {
+                changed |= report_expression(a, written(a), *misread,
+                                             rule->kind == Kind::Number, range);
+            } else if (problem) {
+                tighten(ParseError::Schema, written(a) + ": " + *problem, range);
+            }
+        }
+        for (const auto& r : allowed) {
+            // The names are literals, so `data()` ends in a NUL.
+            if (r.required && !*xml_node.attribute(r.name.data()).value()) {
+                tighten(ParseError::Schema,
+                        tag + " needs `" + std::string(r.name) + "`", range);
+            }
+        }
+        return changed;
+    }
+
+    // A port's vectors have three components, and its normal a direction.
+    void check_port(const PortAttrs& p, SourceRange range) {
+        const std::pair<const char*, const std::string*> vectors[] = {
+            { "position", &p.position_expr }, { "normal", &p.normal_expr },
+            { "up", &p.up_expr } };
+        for (const auto& [name, text] : vectors) {
+            if (text->empty()) continue;
+            // What stands in braces is one number, known later.
+            std::string plain;
+            int depth = 0;
+            for (const char c : *text) {
+                if (c == '{' && depth++ == 0) plain += '1';
+                if (depth == 0) plain += c;
+                if (c == '}') --depth;
+            }
+            std::vector<ExpressionError> ignored;
+            const auto v = ExpressionEvaluator().evaluate_vector(plain, range, ignored);
+            const auto where = "<port name=\"" + shown(p.name) + "\" " + name +
+                               "=\"" + shown(*text) + "\">: ";
+            if (!v) {
+                tighten(ParseError::Schema,
+                    where + "write three numbers, separated by spaces" +
+                    (text == &p.position_expr ? "" : ", or an axis such as `+z`"),
+                    range);
+            } else if (text == &p.normal_expr && v->length() == 0) {
+                tighten(ParseError::Schema,
+                    where + "a normal has a direction, so it is not zero", range);
+            }
+        }
+    }
+
+    // What is read but never drawn or used where it stands.
+    void check_place(const pugi::xml_node& xml_node, NodeType type,
+                     std::uint32_t parent, SourceRange range) {
+        const std::string tag = "<" + std::string(xml_node.name()) + ">";
+        std::unordered_set<std::string_view> names;
+        for (const auto& a : xml_node.attributes()) {
+            if (names.insert(a.name()).second) continue;
+            tighten(ParseError::Parse,
+                "<" + std::string(xml_node.name()) + " " + a.name() + "> is"
+                " written twice; the first value, `" +
+                shown(xml_node.attribute(a.name()).value()) + "`, is used",
+                range);
+        }
+        if (type == NodeType::For && xml_node.attribute("values") &&
+            (xml_node.attribute("from") || xml_node.attribute("to") ||
+             xml_node.attribute("steps"))) {
+            tighten(ParseError::Schema,
+                "<for> has both `values` and a range; `values` is used."
+                " Remove `from`, `to` and `steps`, or `values`", range);
+        }
+        if (type == NodeType::Unknown) return;
+        if (parent == NO_NODE) {
+            if (type != NodeType::Part && type != NodeType::Assembly &&
+                type != NodeType::Def && type != NodeType::Script &&
+                type != NodeType::Sources) {
+                tighten(ParseError::Schema,
+                    tag + " is outside every <part>, so it is not drawn;"
+                    " move it into one", range);
+            }
+            return;
+        }
+        if (type == NodeType::Part && !misplaced.count(parent)) {
+            tighten(ParseError::Schema,
+                "<part> inside another element is not drawn: a part stands"
+                " at the top level of a file. Use a <group> here, or a <def>"
+                " and an instance of it", range);
+        } else if (misplaced.count(parent)) {
+            misplaced.insert(static_cast<std::uint32_t>(result.nodes.size()));
+        } else if (const auto why = why_misplaced(type, parent); !why.empty()) {
+            tighten(ParseError::Schema, tag + why, range);
+            misplaced.insert(static_cast<std::uint32_t>(result.nodes.size()));
+        }
+    }
+
+    // Why an element of `type` is not read inside node `parent`, to follow
+    // its name, or nothing if it is. What the engine or the compiler
+    // reports anyway is left to them.
+    std::string why_misplaced(NodeType type, std::uint32_t parent) const {
+        const auto holder = result.nodes[parent].type;
+        const std::string held = "<" +
+            std::string(builtin_name_from_node_type(holder)) + ">";
+        const auto in = " inside " + held + " ";
+        const bool in_body = holder == NodeType::Part ||
+            holder == NodeType::Def || holder == NodeType::Assembly;
+        if (holder == NodeType::Unknown || holder == NodeType::Instance ||
+            holder == NodeType::Script || holder == NodeType::Sources) return {};
+        if (type == NodeType::Def || type == NodeType::Script ||
+            type == NodeType::Assembly) {
+            return in + "has no place: it stands at the top level of a file,"
+                        " beside the parts";
+        }
+        if (holds_nothing(holder)) {
+            return in + "is not read: " + held + " holds nothing. Write it"
+                        " beside the " + held;
+        }
+        if (takes_a_shape(holder)) {
+            if (is_shape(type) ||
+                (type == NodeType::Helix && holder == NodeType::Sweep)) return {};
+            return in + "is not read: " + held + " is built from a <rect>,"
+                        " <circle> or <path> written directly in it" +
+                   (holder == NodeType::Sweep ? ", and a <helix>" : "");
+        }
+        if ((type == NodeType::Port || type == NodeType::Param) && !in_body) {
+            return in + "is not read: write it directly in the <part> or <def>";
+        }
+        if (type == NodeType::Connect && assembly_depth == 0) {
+            return in + "is not read: it belongs in an <assembly>";
+        }
+        if (in_shape_def || assembly_depth > 0) return {};
+        if (is_shape(type) && holder != NodeType::Loft) {
+            return in + "is a 2D shape and draws nothing: put it in an"
+                        " <extrude>, a <revolve> or a <sweep>";
+        }
+        if (type == NodeType::Sketch) {
+            auto up = parent;
+            while (up != NO_NODE && is_repeat_or_group(result.nodes[up].type)) {
+                up = result.nodes[up].parent;
+            }
+            if (up != NO_NODE && result.nodes[up].type == NodeType::Loft) return {};
+            return in + "draws nothing: a sketch is a cross-section of a <loft>";
+        }
+        return {};
+    }
+
+    // A port or a param may be declared once in its parent.
+    void check_declared_once(const pugi::xml_node& xml_node, NodeType type,
+                             std::uint32_t parent, SourceRange range) {
+        if (type != NodeType::Port && type != NodeType::Param) return;
+        const std::string name = xml_node.attribute("name").value();
+        if (name.empty()) return;
+        const char* const what = type == NodeType::Port ? "port" : "param";
+        if (!declared_in_parent.insert(std::to_string(parent) + " " + what +
+                                       " " + name).second) {
+            tighten(ParseError::Schema,
+                    "<" + std::string(what) + " name=\"" + shown(name) +
+                    "\"> is declared twice here; remove one or rename it",
+                    range);
+        }
+    }
+
+    // Text between elements is read by nothing, so say that it is there.
+    void check_loose_text(const pugi::xml_node& text, bool top_level) {
+        const std::string_view all = text.value();
+        const auto begin = all.find_first_not_of(" \t\r\n");
+        if (begin == std::string_view::npos) return;
+        auto range = make_range(text, line_index, prefix_len, file_id);
+        // The node starts at its leading white space; point at the text.
+        for (const char c : all.substr(0, begin)) {
+            if (c == '\n') { ++range.line; range.column = 1; }
+            else ++range.column;
+        }
+        const auto line = all.substr(begin, all.find_first_of("\r\n", begin) - begin);
+        const auto word = line.substr(0, line.find_first_of(" \t"));
+        if (top_level && detail::is_frontmatter_keyword(word)) {
+            tighten(ParseError::Parse,
+                "`" + shown(line) + "` is below the first `<`, where the "
+                "frontmatter ends, so it is not read. Move it above; a "
+                "comment up there starts with `#`, not `<!--`", range);
+        } else {
+            tighten(ParseError::Parse,
+                "the text `" + shown(line) + "` is not inside an attribute "
+                "and is not read; remove it or make it a `<!-- comment -->`",
+                range);
+        }
     }
 
     // Walk `xml_node` and append a Node for it (and recurse for children).
@@ -514,28 +1066,57 @@ struct Walker {
 
         auto range = make_range(xml_node, line_index, prefix_len, file_id);
 
-        // Round-trip support: if the input already has a src=
-        // back-reference (it does on every .fcadml the bundler emits),
-        // honour it instead of the XML node's physical position.
-        // Without this, recompiling a .fcadml silently rewrites every
-        // src= to point at the .fcadml's own lines, losing the trail
-        // back to the user-authored source.
-        if (auto src_attr = xml_node.attribute("src")) {
-            unsigned file = 0, line = 0, col = 0;
-            const int parsed = std::sscanf(src_attr.value(), "%u:%u:%u",
-                                            &file, &line, &col);
-            if (parsed >= 2) {
-                range.file   = static_cast<SourceFileId>(file);
-                range.line   = static_cast<std::uint32_t>(line);
-                range.column = static_cast<std::uint32_t>(parsed >= 3 ? col : 0);
+        for (auto a : xml_node.attributes()) {
+            if (!has_control_characters(a.value())) continue;
+            tighten(ParseError::Parse,
+                "<" + std::string(xml_node.name()) + " " + a.name() + "=\"" +
+                shown(a.value()) + "\"> holds a control character or a byte that is not"
+                " UTF-8; remove it",
+                range);
+            a.set_value(without_control_characters(a.value()).c_str());
+        }
+
+        // Compiler output says where each element came from; keep that
+        // position rather than the element's place in the compiled text.
+        // Only compiler output is believed: a hand-written `src` could
+        // point every diagnostic at a line of the author's choosing.
+        if (auto src_attr = xml_node.attribute("src"); src_attr && compiled) {
+            const auto ref = parse_source_ref(src_attr.value());
+            if (ref && ref->file < source_count) {
+                range = *ref;
+            } else {
+                push_error(ParseError::Schema,
+                    "<" + std::string(xml_node.name()) + " src=\"" +
+                    shown(src_attr.value()) + "\">: `src` is "
+                    "`file:line:column`, with `file` one of the " +
+                    std::to_string(source_count) + " listed in <sources>",
+                    range);
             }
         }
 
-        auto typed = classify(xml_node, spec);
+        auto typed = classify(xml_node, spec, compiled);
+        if (check_attributes(xml_node, typed.type, range)) {
+            typed = classify(xml_node, spec, compiled);
+        }
+        check_place(xml_node, typed.type, parent, range);
+        if (typed.type == NodeType::Assembly) ++assembly_depth;
+        const bool around = in_shape_def;
+        if (typed.type == NodeType::Def) in_shape_def = !holds_a_solid(xml_node);
+        check_declared_once(xml_node, typed.type, parent, range);
+        if (typed.type == NodeType::Port) {
+            check_port(std::get<PortAttrs>(typed.attrs), range);
+        }
 
         if (typed.type == NodeType::Unknown) {
+            std::string lower = xml_node.name();
+            for (char& c : lower) {
+                if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+            }
+            const auto closest = nearest_name(lower, builtin_names(spec_at(range)));
             push_error(ParseError::Vocabulary,
-                "unknown element <" + std::string(xml_node.name()) + ">",
+                "unknown element <" + std::string(xml_node.name()) + ">" +
+                (closest.empty() ? "" : "; did you mean <" +
+                                        std::string(closest) + ">?"),
                 range);
         }
 
@@ -544,6 +1125,19 @@ struct Walker {
         node.parent = parent;
         node.attrs = std::move(typed.attrs);
         node.source = range;
+        if (const auto it = xml_node.attribute("iteration");
+            it && (compiled || spec < kSpecV04) &&
+            typed.type == NodeType::Group) {
+            const std::string_view text = it.value();
+            const auto [end, ec] = std::from_chars(
+                text.data(), text.data() + text.size(), node.iteration);
+            if (ec != std::errc{} || end != text.data() + text.size()) {
+                push_error(ParseError::Schema,
+                    "<group iteration=\"" + shown(text) +
+                    "\">: `iteration` is a whole number", range);
+                node.iteration = UINT32_MAX;
+            }
+        }
 
         const auto idx = (std::uint32_t)result.nodes.size();
         result.nodes.push_back(std::move(node));
@@ -619,7 +1213,14 @@ struct Walker {
 
         for (auto child = xml_node.first_child(); child;
              child = child.next_sibling()) {
-            if (child.type() != pugi::node_element) continue;
+            if (child.type() != pugi::node_element) {
+                const bool text = child.type() == pugi::node_pcdata ||
+                                  child.type() == pugi::node_cdata;
+                if (text && typed.type != NodeType::Script) {
+                    check_loose_text(child, /*top_level=*/false);
+                }
+                continue;
+            }
             const auto child_idx = walk(child, idx);
             if (child_idx == NO_NODE) continue;
             if (first_child == NO_NODE) first_child = child_idx;
@@ -629,6 +1230,8 @@ struct Walker {
             prev_sibling = child_idx;
         }
         result.nodes[idx].first_child = first_child;
+        if (typed.type == NodeType::Assembly) --assembly_depth;
+        in_shape_def = around;
         return idx;
     }
 };
@@ -682,7 +1285,8 @@ const char* find_forbidden_xml_node(const pugi::xml_node& root) {
 
 BodyResult parse_body(std::string_view body, SourceFileId file_id,
                        std::uint32_t body_line_offset,
-                       SpecVersion spec) {
+                       const BodyContext& context) {
+    const SpecVersion spec = context.spec;
     BodyResult out;
 
     if (body.empty() || std::all_of(body.begin(), body.end(),
@@ -704,9 +1308,7 @@ BodyResult parse_body(std::string_view body, SourceFileId file_id,
     pugi::xml_document doc;
     // parse_pi | parse_doctype | parse_declaration: keep these nodes in
     // the tree (pugixml strips them silently by default) so the body can
-    // be rejected if it contains any — see find_forbidden_xml_node and
-    // spec §2.3. This replaces the old first-16-KiB byte-prefix scan,
-    // which missed PIs/DOCTYPEs deeper in the body.
+    // be rejected if it contains any — see find_forbidden_xml_node.
     auto load_result = doc.load_buffer(
         wrapped.data(), wrapped.size(),
         pugi::parse_default | pugi::parse_ws_pcdata
@@ -721,7 +1323,7 @@ BodyResult parse_body(std::string_view body, SourceFileId file_id,
         // reserved `<?xml …?>` declaration and `<!DOCTYPE …>` forms and
         // fail at load time (a generic PI like `<?foo?>` parses fine and
         // is caught structurally below instead). Map those two statuses
-        // to the CADML-specific spec §2.3 wording rather than surfacing
+        // to our own wording rather than surfacing
         // pugixml's generic text.
         if (load_result.status == pugi::status_bad_pi) {
             e.message = "XML processing instructions (`<?…?>`) are not "
@@ -768,11 +1370,51 @@ BodyResult parse_body(std::string_view body, SourceFileId file_id,
         return out;
     }
 
-    Walker walker{ out, line_index, kPrefix.size(), file_id, spec };
+    const auto sources = root.child("sources");
+    out.compiled = context.compiled || (spec < kSpecV04 && sources);
+
+    std::uint32_t source_count = 0;
+    std::vector<SpecVersion> file_specs;
+    for (auto s = sources.child("source"); s; s = s.next_sibling("source")) {
+        const auto id = parse_source_id(s.attribute("id").value());
+        if (!id) continue;
+        source_count = std::max(source_count, *id + 1);
+        if (!out.compiled) continue;
+        file_specs.resize(source_count, spec);
+        if (const auto own = spec_version_parse_strict(
+                s.attribute("version").value())) {
+            file_specs[*id] = *own;
+        }
+    }
+
+    // Every name an expression in this file may mean.
+    std::unordered_set<std::string> declared(context.params.begin(),
+                                             context.params.end());
+    {
+        std::vector<pugi::xml_node> stack{ root };
+        while (!stack.empty()) {
+            const pugi::xml_node n = stack.back();
+            stack.pop_back();
+            const std::string_view tag = n.name();
+            if (tag == "param") declared.insert(n.attribute("name").value());
+            if (tag == "for") declared.insert(n.attribute("var").value());
+            for (auto c = n.first_child(); c; c = c.next_sibling()) {
+                if (c.type() == pugi::node_element) stack.push_back(c);
+            }
+        }
+    }
+
+    Walker walker{ out, line_index, kPrefix.size(), file_id, spec,
+                   out.compiled, source_count, std::move(declared) };
+    walker.file_specs = std::move(file_specs);
 
     // Walk top-level children.
     std::uint32_t prev_sibling = NO_NODE;
     for (auto child = root.first_child(); child; child = child.next_sibling()) {
+        if (child.type() == pugi::node_pcdata ||
+            child.type() == pugi::node_cdata) {
+            walker.check_loose_text(child, /*top_level=*/true);
+        }
         if (child.type() != pugi::node_element) continue;
         const auto idx = walker.walk(child, NO_NODE);
         if (idx == NO_NODE) continue;
@@ -789,6 +1431,17 @@ BodyResult parse_body(std::string_view body, SourceFileId file_id,
 
 ParseResult parse(std::string_view source, SourceFileId file_id) {
     ParseResult result;
+
+    // No file needs control characters, and they must not reach a terminal
+    // or the compiled output. Blank them here, keeping every offset.
+    std::string cleaned;
+    std::optional<std::size_t> first_control;
+    if (has_control_characters(source)) {
+        cleaned = without_control_characters(source);
+        first_control = std::mismatch(source.begin(), source.end(),
+                                      cleaned.begin()).first - source.begin();
+        source = cleaned;
+    }
 
     // SECURITY: cap source-buffer size before invoking the rest of the
     // pipeline. pugixml allocates a parse tree proportional to input
@@ -825,6 +1478,24 @@ ParseResult parse(std::string_view source, SourceFileId file_id) {
     for (auto& e : fm.errors)   result.errors.push_back(std::move(e));
     for (auto& w : fm.warnings) result.warnings.push_back(std::move(w));
 
+    const SpecVersion spec =
+        spec_version_from_string(result.document.meta.version);
+    auto& since_04 = spec < kSpecV04 ? result.warnings : result.errors;
+    if (first_control) {
+        ParseError e;
+        e.category = ParseError::Parse;
+        e.message  = "the file holds a control character or a byte that is not UTF-8;"
+                     " remove it";
+        e.source.file = file_id;
+        e.source.line = 1 + static_cast<std::uint32_t>(std::count(
+            source.begin(), source.begin() + *first_control, '\n'));
+        const auto line_start = source.rfind('\n', *first_control);
+        e.source.column = static_cast<std::uint32_t>(
+            *first_control - (line_start == std::string_view::npos
+                                  ? 0 : line_start + 1) + 1);
+        since_04.push_back(std::move(e));
+    }
+
     // Compute body line offset — frontmatter's last consumed line.
     std::uint32_t body_line = 1;
     for (std::size_t i = 0; i < fm.body_offset && i < source.size(); ++i) {
@@ -840,11 +1511,14 @@ ParseResult parse(std::string_view source, SourceFileId file_id) {
                 break;
             }
         }
-        // meta was moved into the document above — read the version from
-        // its final home, not the moved-from frontmatter result.
-        auto body = parse_body(
-            body_view, file_id, body_line,
-            spec_version_from_string(result.document.meta.version));
+        BodyContext context;
+        context.spec = spec;
+        context.compiled = result.document.meta.compiled;
+        for (const auto& p : result.document.params) {
+            context.params.push_back(p.name);
+        }
+        auto body = parse_body(body_view, file_id, body_line, context);
+        result.document.meta.compiled = body.compiled;
         result.document.nodes   = std::move(body.nodes);
         result.document.defs    = std::move(body.defs);
         result.document.exports = std::move(body.exports);
@@ -864,16 +1538,25 @@ ParseResult parse(std::string_view source, SourceFileId file_id) {
         result.errors.push_back(std::move(e));
     }
 
-    // Round-trip support: if the input has a top-level <sources> block
-    // (every .fcadml emitted by the bundler does), extract it into
-    // Document.source_files and mark the nodes dead so they don't
-    // re-appear in the body on re-emit. Without this, recompiling a
-    // .fcadml accumulates a duplicate <sources> block on every cycle.
+    // The <sources> table of compiler output becomes
+    // Document.source_files, and its nodes are marked dead so they are
+    // not written a second time. Anywhere else the table is not believed:
+    // it would let a file state the hashes of its own sources.
     for (std::uint32_t i = 0; i < result.document.nodes.size(); ++i) {
         auto& n = result.document.nodes[i];
         if (n.parent != NO_NODE) continue;
         if (n.type != NodeType::Sources) continue;
         if (n.dead) continue;
+        if (!result.document.meta.compiled) {
+            ParseError e;
+            e.category = ParseError::Schema;
+            e.message  = "<sources> is written by the compiler and is not "
+                         "read here; remove it";
+            e.source   = n.source;
+            since_04.push_back(std::move(e));
+            n.dead = true;
+            continue;
+        }
 
         for (std::uint32_t c = n.first_child; c != NO_NODE;
              c = result.document.nodes[c].next_sibling) {
@@ -894,6 +1577,7 @@ ParseResult parse(std::string_view source, SourceFileId file_id) {
             sf.id   = sa.id;
             sf.path = sa.path;
             sf.hash = sa.hash;
+            if (spec_version_parse_strict(sa.version)) sf.version = sa.version;
             if (sa.id >= result.document.source_files.size()) {
                 result.document.source_files.resize(sa.id + 1);
             }

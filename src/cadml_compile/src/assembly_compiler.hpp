@@ -3,20 +3,19 @@
 
 #pragma once
 
+#include "namespaces.hpp"
+#include "param_scopes.hpp"
+
 #include <cadml/types.hpp>
 
 #include <vector>
 
 namespace cadml::compile {
 
-struct CompileError;
-
 namespace detail {
 
-void compile_assemblies(Document& doc,
-                         const std::vector<ParamDecl>& entry_params,
-                         std::vector<CompileError>& errors_out,
-                         std::vector<CompileError>& warnings_out);
+void compile_assemblies(Document& doc, const ParamsByFile& scopes,
+                         const Modules& modules, Diagnostics out);
 
 }  // namespace detail
 }  // namespace cadml::compile

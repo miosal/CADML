@@ -5,6 +5,8 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+
 using namespace cadml;
 
 namespace {
@@ -585,4 +587,115 @@ TEST(Frontmatter, ErrorPointsAtCorrectLine) {
     EXPECT_FALSE(r.ok());
     ASSERT_FALSE(r.errors.empty());
     EXPECT_EQ(r.errors[0].source.line, 3u);
+}
+
+// ─── Checks that are errors from 0.4 and warnings before ────────────
+
+namespace {
+
+// The one diagnostic the lines get under `version 0.4`; under 0.3 the
+// same text must be a warning and the file must still parse.
+std::string complaint(const std::string& lines) {
+    const auto now = parse_fm("version 0.4\n" + lines);
+    const auto older = parse_fm("version 0.3\n" + lines);
+    EXPECT_EQ(now.errors.size(), 1u) << lines;
+    EXPECT_TRUE(older.ok()) << lines;
+    EXPECT_EQ(older.warnings.size(), 1u) << lines;
+    if (now.errors.empty() || older.warnings.empty()) return "";
+    // An older file is also told what was read of a cut expression.
+    const auto& told = older.warnings[0].message;
+    EXPECT_EQ(now.errors[0].message, told.substr(0, std::min(
+        told.find("; read as `"), told.find("; this is an error from version 0.4"))));
+    return now.errors[0].message;
+}
+
+}  // namespace
+
+TEST(FrontmatterChecks, AParamDeclaredTwice) {
+    EXPECT_EQ(complaint("param w = 1\nparam h = 2\nparam w = 3\n"),
+              "param `w`: already declared on line 2; remove one of the two");
+    const auto older = parse_fm("version 0.3\nparam w = 1\nparam w = 3\n");
+    EXPECT_EQ(older.params.size(), 2u);     // the later one still wins
+}
+
+TEST(FrontmatterChecks, ADefaultOutsideItsBounds) {
+    EXPECT_EQ(complaint("param d = 50 (min=3, max=30)\n"),
+              "param `d`: the default 50 is above max=30");
+    EXPECT_EQ(complaint("param d = 1 (min=3)\n"),
+              "param `d`: the default 1 is below min=3");
+    EXPECT_EQ(complaint("param d = 4 (min=5, max=3)\n"),
+              "param `d`: min=5 is greater than max=3");
+    const auto r = parse_fm("version 0.4\nparam d = 50 (max=30)\n");
+    ASSERT_EQ(r.errors.size(), 1u);
+    EXPECT_EQ(r.errors[0].category, ParseError::Validation);
+    EXPECT_EQ(r.errors[0].source.line, 2u);
+    // On the bounds, and an expression, are fine here.
+    EXPECT_TRUE(parse_fm("version 0.4\nparam a = 3 (min=3, max=3)\n"
+                         "param b = {a * 100} (max=5)\n").ok());
+}
+
+TEST(FrontmatterChecks, AnOlderFileIsToldWhatWillBeAnError) {
+    const auto r = parse_fm("version 0.3\nparam d = 50 (max=30)\n");
+    ASSERT_EQ(r.warnings.size(), 1u);
+    EXPECT_EQ(r.warnings[0].message, "param `d`: the default 50 is above max=30;"
+                                     " this is an error from version 0.4");
+}
+
+TEST(FrontmatterChecks, ANameWithAnUnderscore) {
+    const auto r = parse_fm("version 0.4\nparam hole_d = 3\n");
+    ASSERT_EQ(r.errors.size(), 1u);
+    EXPECT_EQ(r.errors[0].message, "param `hole_d`: a name holds only lowercase"
+                                   " letters, digits and hyphens");
+    const auto missing = parse_fm("version 0.4\nparam d 3\n");
+    ASSERT_EQ(missing.errors.size(), 1u);
+    EXPECT_EQ(missing.errors[0].message, "param `d`: expected `=` after the name");
+}
+
+TEST(FrontmatterChecks, ADefaultThatIsNotAnExpression) {
+    EXPECT_NE(complaint("param w = 10mm\n").find("param `w`: "), std::string::npos);
+    EXPECT_NE(complaint("param w = 1,5\n").find("1.5"), std::string::npos);
+    EXPECT_NE(complaint("param w = 2 ^ 3\n").find("pow(a, b)"), std::string::npos);
+    EXPECT_NE(complaint("param w = 4\nparam x = {w-2}\n").find("`w - 2`"),
+              std::string::npos);
+    EXPECT_TRUE(parse_fm("version 0.4\nparam wall-t = 2\n"
+                         "param x = {wall-t * 2}\nparam y = m.f(x, 3)\n").ok());
+
+    // An older file keeps the value that was read then.
+    const auto older = parse_fm("version 0.3\nparam w = 10mm\n");
+    ASSERT_EQ(older.params.size(), 1u);
+    EXPECT_EQ(older.params[0].value_expr, "10");
+    EXPECT_NE(older.warnings[0].message.find("; read as `10`"), std::string::npos);
+}
+
+TEST(FrontmatterChecks, AnImportBelowAParam) {
+    EXPECT_EQ(complaint("param w = 1\nimport \"a.cadml\"\n"),
+              "`import` lines come before the first `param` line; move this one up");
+    // A setting further down is still only a warning.
+    const auto r = parse_fm("version 0.4\nparam w = 1\nunits cm\n");
+    EXPECT_TRUE(r.ok());
+    EXPECT_EQ(r.warnings.size(), 1u);
+}
+
+TEST(FrontmatterChecks, TheVersionLineMayComeAfterWhatItJudges) {
+    const auto now = parse_fm("param w = 1\nparam w = 2\nversion 0.4\n");
+    EXPECT_EQ(now.errors.size(), 1u);
+    const auto older = parse_fm("param w = 1\nparam w = 2\nversion 0.3\n");
+    EXPECT_TRUE(older.errors.empty());
+    EXPECT_EQ(older.warnings.size(), 2u);   // twice, and the order
+}
+
+TEST(Frontmatter, CompiledMarksCompilerOutput) {
+    const auto r = parse_fm("version 0.4\ncompiled\nunits cm\n<part/>");
+    ASSERT_TRUE(r.ok());
+    EXPECT_TRUE(r.meta.compiled);
+    EXPECT_FALSE(parse_fm("version 0.4\n").meta.compiled);
+
+    EXPECT_FALSE(parse_fm("version 0.4\ncompiled yes\n").ok());
+    EXPECT_FALSE(parse_fm("version 0.4\ncompiled\ncompiled\n").ok());
+
+    const auto with_param = parse_fm("version 0.4\ncompiled\nparam w = 1\n");
+    ASSERT_EQ(with_param.errors.size(), 1u);
+    EXPECT_NE(with_param.errors[0].message.find(
+                  "a compiled file has no `param` lines"), std::string::npos);
+    EXPECT_FALSE(parse_fm("version 0.4\ncompiled\nimport \"a.cadml\"\n").ok());
 }

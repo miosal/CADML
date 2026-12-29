@@ -347,6 +347,46 @@ TEST(Imports, LinksToOtherKindsOfFilesAreRefused) {
 }
 
 // Used where the system can't resolve a path to its real one.
+TEST(Imports, AFolderThatLinksToItsParentDoesNotImportWithoutEnd) {
+    TempProject p;
+    p.write("a.cadml",
+        "version 0.4\nunits mm\n"
+        "import \"d/a.cadml\" as x\nimport \"e/a.cadml\" as y\n"
+        "<part name=\"p\"><extrude height=\"1\"><circle r=\"1\"/></extrude>"
+        "</part>");
+    std::error_code ec;
+    fs::create_directory_symlink(".", p.root / "d", ec);
+    fs::create_directory_symlink(".", p.root / "e", ec);
+    if (ec) return;                 // no links on this file system
+    const auto r = compile_file(p.root / "a.cadml");
+    // The entry file's own name is not known to the import chain, so the
+    // cycle shows one step in: at each import of each of the two copies.
+    ASSERT_EQ(r.errors.size(), 4u);
+    EXPECT_EQ(r.errors[0].message, "circular import: `d/a.cadml` is `a.cadml`,"
+                                   " which is already in the import chain");
+}
+
+TEST(Imports, AThousandImportedFilesAreTheMost) {
+    TempProject p;
+    const auto entry = [&](int files) {
+        std::string text = "version 0.4\nunits mm\n";
+        for (int i = 0; i < files; ++i) {
+            const std::string name = "f" + std::to_string(i);
+            p.write(name + ".cadml", "version 0.4\nunits mm\n"
+                "<part name=\"" + name + "\"><extrude height=\"1\">"
+                "<circle r=\"1\"/></extrude></part>");
+            text += "import \"" + name + ".cadml\"\n";
+        }
+        p.write("entry.cadml", text + "<part name=\"p\"><extrude height=\"1\">"
+                               "<circle r=\"1\"/></extrude></part>");
+        return compile_file(p.root / "entry.cadml");
+    };
+    EXPECT_TRUE(entry(1000).ok());
+    const auto r = entry(1001);
+    ASSERT_EQ(r.errors.size(), 1u);
+    EXPECT_NE(r.errors[0].message.find("f1000.cadml"), std::string::npos);
+}
+
 TEST(Imports, FreeOfLinksSeesLinksAtEveryStep) {
     TempProject p;
     p.write("real.cadml", "version 0.3\n");
@@ -362,4 +402,79 @@ TEST(Imports, FreeOfLinksSeesLinksAtEveryStep) {
     fs::create_directory_symlink("sub", p.root / "dir", ec);
     EXPECT_FALSE(free_of_links(p.root, "link.cadml"));
     EXPECT_FALSE(free_of_links(p.root, "dir/part.cadml"));
+}
+
+// ─── Compiled output as input ───────────────────────────────────────
+
+// A script that reads a param while it loads used to fail on the compiled
+// file, where params are no longer in the frontmatter. Compiled output
+// keeps its scripts for the record and does not run them.
+TEST(CompiledInput, ScriptsAreKeptAndNotRunAgain) {
+    TempProject proj;
+    proj.write("m.lua", "local half = cadml.param('w') / 2\n"
+                        "function h() return half end\n");
+    proj.write("a.cadml",
+        "version 0.4\nimport \"m.lua\" as m\nparam w = 8\n"
+        "<script>local third = w / 3\nfunction t() return third end</script>\n"
+        "<part name=\"p\"><extrude height=\"{m.h()}\">"
+        "<circle r=\"{t()}\"/></extrude></part>\n");
+    const auto first = compile_file(proj.root / "a.cadml");
+    ASSERT_TRUE(first.ok()) << first.errors[0].message;
+    EXPECT_NE(first.flat_text.find("version 0.4.0\ncompiled\n"), std::string::npos);
+    EXPECT_NE(first.flat_text.find("local third"), std::string::npos);
+
+    proj.write("a.fcadml", first.flat_text);
+    const auto second = compile_file(proj.root / "a.fcadml");
+    ASSERT_TRUE(second.ok()) << second.errors[0].message;
+    EXPECT_EQ(second.flat_text, first.flat_text);
+}
+
+// The table of a compiled file still describes the files it was made
+// from: the first entry must not be renamed to the compiled file while
+// keeping the hash of the original.
+TEST(CompiledInput, TheSourcesTableIsCarriedThrough) {
+    TempProject proj;
+    proj.write("a.cadml",
+        "version 0.4\n<part name=\"p\">"
+        "<for var=\"i\" from=\"0\" to=\"1\" steps=\"2\">"
+        "<group transform=\"translate({i}, 0, 0)\">"
+        "<extrude height=\"1\"><circle r=\"1\"/></extrude></group></for></part>\n");
+    const auto first = compile_file(proj.root / "a.cadml");
+    ASSERT_TRUE(first.ok()) << first.errors[0].message;
+    EXPECT_NE(first.flat_text.find("iteration=\"1\""), std::string::npos);
+
+    proj.write("b.fcadml", first.flat_text);
+    const auto second = compile_file(proj.root / "b.fcadml");
+    ASSERT_TRUE(second.ok()) << second.errors[0].message;
+    EXPECT_NE(second.flat_text.find("path=\"a.cadml\""), std::string::npos);
+    EXPECT_EQ(second.flat_text.find("b.fcadml"), std::string::npos);
+    EXPECT_EQ(second.flat_text, first.flat_text);
+}
+
+// What the parser only warns about in an older file must still reach
+// whoever compiles it, for the entry and for what it imports.
+TEST(CompiledInput, ParserWarningsReachTheResult) {
+    TempProject proj;
+    proj.write("leg.cadml",
+        "version 0.3\n<part name=\"leg\">"
+        "<extrude height=\"1\" symetric=\"true\"><circle r=\"1\"/></extrude></part>\n");
+    proj.write("a.cadml",
+        "version 0.3\nimport \"leg.cadml\"\nparam w = 1\nparam w = 2\n"
+        "<part name=\"p\"><leg/></part>\n");
+    const auto older = compile_file(proj.root / "a.cadml");
+    ASSERT_TRUE(older.ok()) << older.errors[0].message;
+    const auto warned = [&](std::string_view part) {
+        for (const auto& w : older.warnings) {
+            if (w.message.find(part) != std::string::npos) return true;
+        }
+        return false;
+    };
+    EXPECT_TRUE(warned("param `w`: already declared on line 3"));
+    EXPECT_TRUE(warned("did you mean `symmetric`?"));
+
+    proj.write("b.cadml",
+        "version 0.4\nparam w = 1\nparam w = 2\n<part name=\"p\"/>\n");
+    const auto now = compile_file(proj.root / "b.cadml");
+    ASSERT_FALSE(now.ok());
+    EXPECT_NE(now.errors[0].message.find("already declared"), std::string::npos);
 }

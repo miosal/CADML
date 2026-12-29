@@ -1,4 +1,4 @@
-version 0.3
+version 0.4
 units mm
 description "Square peg fitted into a square cavity, as two separate <part>s positioned by arithmetic transforms. cadmlcheck verifies the clearance gap (no interference)."
 

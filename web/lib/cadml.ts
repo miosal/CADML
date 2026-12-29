@@ -30,13 +30,15 @@ export interface InMemoryFile {
 export interface SceneTexture {
   mime:  string;       // 'image/png' | 'image/jpeg'
   bytes: Uint8Array;   // the image file, as-is
-  scale: number;       // document units per tile, always > 0
+  scale: number;       // size of one tile in the units of `stl`, always > 0
 }
 
 export interface ScenePart {
   name:    string;
   color:   string;              // '#rrggbb' as authored, '' when none
-  stl:     Uint8Array;          // this part alone, binary STL
+  // This part alone, binary STL: millimetres for a document of 0.4 or
+  // later, document units for an older one.
+  stl:     Uint8Array;
   texture: SceneTexture | null;
 }
 

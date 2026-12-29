@@ -5,54 +5,74 @@
 
 #include <cadml/engine/flat_evaluator.hpp>
 
-#include <cstdint>
+#include <cadml/constants.hpp>
+
+#include <array>
+#include <cstddef>
 #include <string>
 #include <utility>
 #include <vector>
 
 namespace cadml::engine {
 
-// One pair of parts whose meshes interfere (intersect with volume
-// above the configured tolerance). Reports carry only part names
-// today; a future revision can add `SourceRange` fields when a UI
-// consumer needs click-to-source navigation on the report.
+// The bodies that the checks below compare. A part compiled from an
+// `<assembly>` is replaced by one part per instance, named by the instance
+// id; every other part is kept. `errors` holds what stopped an instance
+// from being built on its own.
+[[nodiscard]] FlatEvalResult split_assemblies(const Document& doc,
+                                              const FlatEvalResult& result);
+
+// Two parts that share volume. The box is where they share it.
 struct InterferenceReport {
     std::string part_a;
     std::string part_b;
-    double      volume = 0.0;     // measured intersection volume
+    double      volume = 0.0;
+    std::array<double, 3> bbox_min{ 0, 0, 0 };
+    std::array<double, 3> bbox_max{ 0, 0, 0 };
+};
+
+// Two parts whose surfaces are closer than the gap asked for. `at` is the
+// middle of the shortest line between them. A distance of zero means they
+// touch there; how far apart they are elsewhere is not measured.
+struct GapReport {
+    std::string part_a;
+    std::string part_b;
+    double      distance = 0.0;
+    std::array<double, 3> at{ 0, 0, 0 };
 };
 
 struct [[nodiscard]] InterferenceResult {
     std::vector<InterferenceReport>   reports;
-    std::vector<FlatEvalError>        errors;     // measurement failures
+    std::vector<GapReport>            gaps;       // only with `min_gap`
+    // What could not be measured: a part that is not closed, or a limit
+    // below that stopped the comparison early.
+    std::vector<FlatEvalError>        errors;
     [[nodiscard]] bool ok() const { return errors.empty(); }
     bool clean() const { return ok() && reports.empty(); }
 };
 
 struct InterferenceOptions {
-    // Volume tolerance, in cubic units of the document. Pairs with
-    // measured intersection volume ≤ tolerance are considered clean.
-    // Default 0 — any non-trivial overlap is flagged.
+    // Volume tolerance, in cubic units of the document. Pairs that share
+    // no more than this are clean, so parts that only touch always are.
     double tolerance = 0.0;
 
-    // Pairs of part names whose mutual overlap is acceptable
-    // (suppressed from reports). Symmetric: `{"a","b"}` suppresses
-    // both (a,b) and (b,a). Populated by callers that read
-    // `Document::meta.allow_interference_pairs` (set by the bundler
-    // from `<connect ... allow-interference="true"/>`).
+    // Pairs of part names that may overlap, in either order: the
+    // document's `meta.allow_interference_pairs`.
     std::vector<std::pair<std::string, std::string>> allow_pairs;
+
+    // Above zero, pairs closer than this that do not overlap are listed
+    // in `gaps`.
+    double min_gap = 0.0;
+
+    // Pairs whose boxes overlap are intersected, which costs a boolean
+    // each. The comparison stops with an error after this many, and after
+    // this many reports.
+    std::size_t max_pairs   = kMaxBooleanOperands;
+    std::size_t max_reports = kMaxDiagnostics;
 };
 
-// Walk every (i, j) pair of `result.parts` and measure the
-// intersection volume. Volumes greater than `opts.tolerance` are
-// recorded as InterferenceReport entries; measurement failures land
-// in errors so the caller can distinguish "no interference" from
-// "couldn't tell".
-//
-// O(n²) where n = result.parts.size(). For small assemblies (<100
-// parts) this is fine; tools that scale further can pre-cull with
-// bounding-box checks before the full Manifold intersect — left as
-// a future optimization.
+// Compares every pair of `result.parts`: the volume they share and, if
+// asked for, the gap between them.
 InterferenceResult check_interference(const FlatEvalResult& result,
                                         const InterferenceOptions& opts = {});
 

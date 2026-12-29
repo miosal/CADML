@@ -1,6 +1,8 @@
 add_executable(cadml_examples_tests
+    test_docs_samples.cpp
     test_examples_compile.cpp
     test_examples_metrics.cpp
+    test_same_design.cpp
 )
 
 target_link_libraries(cadml_examples_tests
@@ -17,6 +19,7 @@ target_compile_features(cadml_examples_tests PRIVATE cxx_std_20)
 target_compile_definitions(cadml_examples_tests PRIVATE
     CADML_EXAMPLES_DIR="${CMAKE_SOURCE_DIR}/examples"
     CADML_METRICS_MANIFEST="${CMAKE_CURRENT_SOURCE_DIR}/example-metrics.txt"
+    CADML_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
 )
 
 add_test(NAME cadml_examples COMMAND cadml_examples_tests)

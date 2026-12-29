@@ -2,11 +2,15 @@
 // Copyright 2026 miosal@cadml.org
 
 #include <cadml/compile/bundler.hpp>
+#include <cadml/engine/flat_analysis.hpp>
+#include <cadml/engine/flat_analysis.hpp>
+#include <cadml/engine/flat_check.hpp>
 #include <cadml/engine/flat_evaluator.hpp>
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cmath>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -71,8 +75,52 @@ TEST_P(ExampleCompiles, CompileAndEvaluate) {
     for (const auto& p : eval_result.parts) {
         total_triangles += p.mesh.triangle_count();
     }
+    for (const auto& p : cadml::engine::split_assemblies(
+             compile_result.document, eval_result).parts) {
+        const auto t = cadml::engine::flat_topology_adjacency(p.mesh);
+        EXPECT_EQ(t.body_count, 1u) << path << ": part " << p.name;
+        EXPECT_FALSE(t.sheet_at) << path << ": part " << p.name;
+    }
     EXPECT_GT(total_triangles, 0u)
         << "example " << path.string() << " evaluated to zero triangles";
+}
+
+// Compiled output is itself input: every tool that takes a `.cadml` takes
+// the `.fcadml` made from it. Compiling it again must change nothing.
+TEST_P(ExampleCompiles, CompiledOutputCompilesToItself) {
+    const auto path = GetParam();
+    const auto volumes = [](const cadml::Document& doc) {
+        std::vector<double> out;
+        const auto evaluated = cadml::engine::evaluate_flat(doc);
+        EXPECT_TRUE(evaluated.ok());
+        for (const auto& part : evaluated.parts) {
+            out.push_back(cadml::engine::flat_mass_properties(
+                part.mesh, /*density=*/0.0, 1.0).volume_mm3);
+        }
+        return out;
+    };
+
+    for (const bool with_sources : { true, false }) {
+        cadml::compile::CompileOptions opts;
+        opts.include_source_map = with_sources;
+        const auto first = cadml::compile::compile_file(path, opts);
+        ASSERT_TRUE(first.ok());
+        const auto second = cadml::compile::compile_string(
+            first.flat_text, path.parent_path(), opts);
+        ASSERT_TRUE(second.ok())
+            << (with_sources ? "with" : "without") << " sources: "
+            << second.errors[0].message;
+        EXPECT_EQ(first.flat_text, second.flat_text);
+
+        const auto before = volumes(first.document);
+        const auto after = volumes(second.document);
+        ASSERT_EQ(before.size(), after.size());
+        ASSERT_FALSE(before.empty());
+        for (std::size_t i = 0; i < before.size(); ++i) {
+            EXPECT_NEAR(before[i], after[i], 1e-9 * std::abs(before[i]))
+                << "part " << i;
+        }
+    }
 }
 
 // Friendly test names: derive from the .cadml file stem.

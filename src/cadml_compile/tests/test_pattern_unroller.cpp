@@ -238,3 +238,53 @@ TEST(PatternUnroller, PropellerWithThreeBlades) {
     EXPECT_EQ(count_substr(r.flat_text, "<blade"),  3u);
     EXPECT_EQ(count_substr(r.flat_text, "rotate("), 3u);
 }
+
+// ─── Counts and axes ─────────────────────────────────────────────────
+
+namespace {
+
+std::string patterned(const std::string& version, const std::string& attrs) {
+    return "version " + version + "\n<part name=\"p\"><pattern " + attrs +
+           "><extrude height=\"1\"><circle r=\"1\"/></extrude></pattern></part>";
+}
+
+}  // namespace
+
+TEST(PatternUnroller, CountThatIsNotAWholeNumber) {
+    const std::string attrs =
+        "type=\"linear\" count=\"2.5\" axis=\"+x\" spacing=\"10\"";
+    const auto now = cs(patterned("0.4", attrs));
+    ASSERT_EQ(now.errors.size(), 1u);
+    EXPECT_EQ(now.errors[0].message,
+              "<pattern count> is `2.5`, which is not a whole number");
+    const auto older = cs(patterned("0.3", attrs));
+    ASSERT_TRUE(older.ok());
+    ASSERT_EQ(older.warnings.size(), 1u);
+    EXPECT_NE(older.warnings[0].message.find("error from version 0.4"),
+              std::string::npos);
+    EXPECT_EQ(count_substr(older.flat_text, "<circle"), 2u);
+}
+
+TEST(PatternUnroller, AxisIsADirection) {
+    const std::string attrs =
+        "type=\"linear\" count=\"2\" axis=\"3 4 0\" spacing=\"10\"";
+    const auto now = cs(patterned("0.4", attrs));
+    ASSERT_TRUE(now.ok()) << now.errors[0].message;
+    EXPECT_TRUE(now.warnings.empty());
+    EXPECT_NE(now.flat_text.find("translate(6, 8, 0)"), std::string::npos)
+        << now.flat_text;
+
+    // Before 0.4 the length scaled the spacing: kept, and said.
+    const auto older = cs(patterned("0.3", attrs));
+    ASSERT_TRUE(older.ok());
+    ASSERT_EQ(older.warnings.size(), 1u);
+    EXPECT_NE(older.warnings[0].message.find("multiply `spacing` by 5"),
+              std::string::npos);
+    EXPECT_NE(older.flat_text.find("translate(30, 40, 0)"), std::string::npos);
+
+    const auto none = cs(patterned("0.4",
+        "type=\"linear\" count=\"2\" axis=\"0 0 0\" spacing=\"10\""));
+    ASSERT_EQ(none.errors.size(), 1u);
+    EXPECT_NE(none.errors[0].message.find("is not a direction"),
+              std::string::npos);
+}

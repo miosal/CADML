@@ -1,92 +1,105 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 miosal@cadml.org
 
-#include <cadml/compile/bundler.hpp>
 #include <cadml/engine/flat_analysis.hpp>
 
-#include "cli_panic.hpp"
+#include "cli_common.hpp"
 
 #include <cstdio>
-#include <filesystem>
-#include <iostream>
+#include <cstdlib>
 #include <map>
 #include <string>
-#include <string_view>
+#include <utility>
 
-namespace fs = std::filesystem;
+namespace cli = cadml::cli;
 
-int main(int argc, char** argv) {
-    ::cadml::cli::install_panic_handler();
-    fs::path entry;
+namespace {
+
+const char* const kUsage =
+    "cadmlholes - the round holes in each part\n"
+    "\n"
+    "Lists every hole an extruded <circle> cut, wherever it was written,\n"
+    "once for each wall it went through, with the depth of material along\n"
+    "the axis. The kind is what the finished part shows: `through`,\n"
+    "`blind`, or `closed` for a cavity without a mouth. Holes drawn into a\n"
+    "2D profile, revolved bores and notches that go less than half way\n"
+    "round are not listed. A <circle> with few segments counts as round,\n"
+    "across its corners; one that a transform stretched does not.\n"
+    "\n"
+    "Usage: cadmlholes <entry.cadml> [options]\n"
+    "\n"
+    "  --csv               Comma-separated output\n";
+
+const char* kind(const cadml::engine::HoleEntry& e) {
+    return e.through ? "through" : e.closed ? "closed" : "blind";
+}
+
+int tool(cli::Args& args) {
+    std::filesystem::path entry;
     bool csv = false;
-
-    for (int i = 1; i < argc; ++i) {
-        std::string_view arg = argv[i];
-        if (arg == "-h" || arg == "--help") {
-            std::cout <<
-                "cadmlholes - cylindrical-feature inventory\n"
-                "Usage: cadmlholes <entry.cadml> [--csv]\n";
-            return 0;
-        }
-        if (arg == "--csv") { csv = true; continue; }
-        if (!arg.empty() && arg[0] == '-') {
-            std::cerr << "error: unknown option `" << arg << "`\n"; return 2;
-        }
-        if (entry.empty()) { entry = std::string(arg); continue; }
-        std::cerr << "error: unexpected positional `" << arg << "`\n"; return 2;
-    }
-    if (entry.empty()) {
-        std::cerr << "Usage: cadmlholes <entry.cadml>\n"; return 2;
+    cadml::compile::CompileOptions opts;
+    while (args.next()) {
+        if (args.is("--csv"))               csv = true;
+        else if (!args.shared_option(opts)) args.positional(entry);
     }
 
-    auto cr = cadml::compile::compile_file(entry);
-    for (const auto& w : cr.warnings) std::fprintf(stderr, "warning: %s\n", w.message.c_str());
-    for (const auto& e : cr.errors)   std::fprintf(stderr, "error: %s\n",   e.message.c_str());
-    if (!cr.ok()) return 1;
-
-    auto report = cadml::engine::flat_holes(cr.document);
-
-    // Document units → label suffix. flat_holes returns raw doc-unit
-    // diameters / depths; the CSV column headers and the table /
-    // catalog labels follow the file's declared units.
-    const std::string u = cr.document.meta.units.empty()
-        ? std::string{ "mm" } : cr.document.meta.units;
+    cli::Design design;
+    if (!cli::load(entry, opts, design)) return cli::kExitDesign;
+    const auto report =
+        cadml::engine::flat_holes(design.compile.document, design.eval);
+    auto at = [&](const auto& e, const char* between) {
+        return design.length(e.at[0]) + between + design.length(e.at[1]) +
+               between + design.length(e.at[2]);
+    };
+    const char* u = design.units.c_str();
+    if (report.unread > 0) {
+        cli::report("warning", "", std::to_string(report.unread) +
+                    " <circle>(s) cut a surface that cannot be read as a"
+                    " round hole; it is not listed");
+    }
 
     if (csv) {
-        std::printf("part,role,node_id,diameter_%s,depth_%s,axis,error\n",
-                    u.c_str(), u.c_str());
+        std::printf("part,diameter_%s,depth_%s,kind,axis,x,y,z,node_id\n", u, u);
         for (const auto& e : report.entries) {
-            std::printf("%s,%s,%u,%.3f,%.3f,%s,%s\n",
-                        e.part_name.c_str(), e.role.c_str(),
-                        e.node_id, e.diameter_mm, e.depth_mm,
-                        e.axis.c_str(), e.error_hint.c_str());
+            std::printf("%s,%s,%s,%s,%s,%s,%u\n",
+                        cli::printable(e.part_name).c_str(),
+                        design.length(e.diameter).c_str(),
+                        design.length(e.depth).c_str(),
+                        kind(e),
+                        e.axis.c_str(), at(e, ",").c_str(), e.node_id);
         }
-        return 0;
+        return cli::kExitOk;
     }
-
     if (report.entries.empty()) {
-        std::printf("(no drilled holes detected)\n");
-        return 0;
+        std::printf("(no round holes found; holes drawn into a 2D profile and"
+                    " revolved bores are not listed)\n");
+        return cli::kExitOk;
     }
 
-    // Roll up by diameter for a "drill catalog" summary at the end.
-    std::map<double, int> by_diameter;
-    const std::string dia_hdr   = "dia ("   + u + ")";
-    const std::string depth_hdr = "depth (" + u + ")";
-    std::printf("%-30s  %-9s  %6s  %10s  %10s  %s\n",
-                "part", "role", "node", dia_hdr.c_str(),
-                depth_hdr.c_str(), "axis");
+    const std::string dia = std::string("dia (") + u + ")";
+    const std::string depth = std::string("depth (") + u + ")";
+    std::printf("%-24s  %10s  %10s  %-7s  %-5s  %s\n", "part", dia.c_str(),
+                depth.c_str(), "kind", "axis", "mouth at");
+    // As printed, so that holes of one size count together.
+    std::map<double, std::pair<std::string, int>> sizes;
     for (const auto& e : report.entries) {
-        std::printf("%-30s  %-9s  %6u  %10.3f  %10.3f  %s%s%s\n",
-                    e.part_name.c_str(), e.role.c_str(), e.node_id,
-                    e.diameter_mm, e.depth_mm, e.axis.c_str(),
-                    e.error_hint.empty() ? "" : "  *",
-                    e.error_hint.empty() ? "" : e.error_hint.c_str());
-        if (e.diameter_mm > 0) ++by_diameter[e.diameter_mm];
+        const std::string diameter = design.length(e.diameter);
+        std::printf("%-24s  %10s  %10s  %-7s  %-5s  %s\n",
+                    cli::printable(e.part_name).c_str(), diameter.c_str(),
+                    design.length(e.depth).c_str(),
+                    kind(e), e.axis.c_str(),
+                    at(e, ", ").c_str());
+        auto& size = sizes[std::strtod(diameter.c_str(), nullptr)];
+        size.first = diameter;
+        ++size.second;
     }
-    std::printf("\nDrill catalog (rolled up by diameter):\n");
-    for (const auto& [d, n] : by_diameter) {
-        std::printf("  %6.3f %s   x %d\n", d, u.c_str(), n);
+    std::printf("\n%zu hole(s) by diameter:\n", report.entries.size());
+    for (const auto& [d, size] : sizes) {
+        std::printf("  %8s %s  x %d\n", size.first.c_str(), u, size.second);
     }
-    return 0;
+    return cli::kExitOk;
 }
+
+}  // namespace
+
+int main(int argc, char** argv) { return cli::run(argc, argv, kUsage, tool); }

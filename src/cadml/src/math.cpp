@@ -11,6 +11,9 @@
 #include <cstdlib>        // strtod (host's), _strtod_l on Windows
 #include <string>
 #include <system_error>
+#if defined(__APPLE__)
+#include <xlocale.h>      // newlocale, uselocale, strtod_l
+#endif
 
 namespace cadml {
 
@@ -63,20 +66,23 @@ Mat4 Mat4::rotation(double angle_deg, double ax, double ay, double az) {
     const double nx = ax / len, ny = ay / len, nz = az / len;
 
     Mat4 r{};
+    // The diagonal is written so that turning about x, y or z leaves that
+    // coordinate as it is, to the last bit: faces that lay in one plane
+    // still do.
     // column 0
-    r.m[0]  = c + nx * nx * t;
+    r.m[0]  = nx * nx + c * (1.0 - nx * nx);
     r.m[1]  = ny * nx * t + nz * s;
     r.m[2]  = nz * nx * t - ny * s;
     r.m[3]  = 0;
     // column 1
     r.m[4]  = nx * ny * t - nz * s;
-    r.m[5]  = c + ny * ny * t;
+    r.m[5]  = ny * ny + c * (1.0 - ny * ny);
     r.m[6]  = nz * ny * t + nx * s;
     r.m[7]  = 0;
     // column 2
     r.m[8]  = nx * nz * t + ny * s;
     r.m[9]  = ny * nz * t - nx * s;
-    r.m[10] = c + nz * nz * t;
+    r.m[10] = nz * nz + c * (1.0 - nz * nz);
     r.m[11] = 0;
     // column 3
     r.m[12] = 0;
@@ -167,11 +173,12 @@ Mat4 transpose_rotation(const Mat4& m) {
     return r;
 }
 
-// Diag(1, 1, -1) — flips the +Z axis. Inserted between port frames so
-// the two ports' normals end up anti-parallel after alignment.
-Mat4 flip_z() {
+// Half a turn about a port frame's `up`: the normal is reversed, so the
+// two ports face each other, and `up` stays. Negating the normal alone
+// would be a mirror image, which no placement can produce.
+Mat4 half_turn_about_up() {
     Mat4 m{};
-    m.m[0] = 1; m.m[5] = 1; m.m[10] = -1; m.m[15] = 1;
+    m.m[0] = -1; m.m[5] = 1; m.m[10] = -1; m.m[15] = 1;
     return m;
 }
 
@@ -196,78 +203,62 @@ Mat4 compute_port_alignment(Vec3 a_pos, Vec3 a_normal, Vec3 a_up,
     const Mat4 frame_A = frame_to_mat4(rA, uA, nA);
     const Mat4 frame_B = frame_to_mat4(rB, uB, nB);
 
-    // R = frame_B * flip_Z * frame_A^T.
-    const Mat4 R = frame_B * flip_z() * transpose_rotation(frame_A);
-
-    const Vec3 world_pB    = transform_b.transform_point(b_pos);
-    const Vec3 rotated_pA  = R.transform_point(a_pos);
-    const Vec3 t = world_pB - rotated_pA;
-
-    return Mat4::translation(t.x, t.y, t.z) * R;
+    // Port A onto port B, both in B's own space; `transform_b` then takes
+    // the pair to where B is.
+    const Mat4 R =
+        frame_B * half_turn_about_up() * transpose_rotation(frame_A);
+    const Vec3 t = b_pos - R.transform_point(a_pos);
+    return transform_b * Mat4::translation(t.x, t.y, t.z) * R;
 }
 
 // ─── Mat4 → transform string ─────────────────────────────────────────
 //
-// KNOWN LIMITATION: emits axis-angle (rotate) form which can't represent
-// improper rotations (det == -1, equivalent to mirror + rotation). For
-// inputs from compute_port_alignment with flipped chirality, the
-// extracted rotation has zero axis components, producing the degenerate
-// "rotate(angle, 0, 0, 0)" string. The engine parses zero-axis rotation
-// as identity — visually correct for parts symmetric across the mirror
-// plane (bolts, washers, plates) but wrong for asymmetric ones.
-// TODO(0.3): emit matrix(...) form when det(R) < 0 and extend the
-// engine's transform parser to handle it.
+// `m` must be a rotation followed by a translation, which is all that port
+// alignment produces.
 
 std::string mat4_to_transform_string(const Mat4& m) {
-    constexpr double kPiLocal = 3.14159265358979323846;
-    const double tx = m.m[12];
-    const double ty = m.m[13];
-    const double tz = m.m[14];
-
-    const bool has_rotation =
-        std::abs(m.m[0] - 1) > 1e-6 ||
-        std::abs(m.m[5] - 1) > 1e-6 ||
-        std::abs(m.m[10] - 1) > 1e-6 ||
-        std::abs(m.m[1])     > 1e-6 ||
-        std::abs(m.m[2])     > 1e-6 ||
-        std::abs(m.m[4])     > 1e-6;
-
-    const bool has_translation =
-        std::abs(tx) > 1e-6 || std::abs(ty) > 1e-6 || std::abs(tz) > 1e-6;
-
-    // Format helpers — locale-pinned so commas only ever appear as
-    // argument separators, never as decimal points (which would
-    // collide with the comma separator and break the parser).
+    // Twelve digits keep a metre-long part exact to well under a
+    // nanometre; rounding noise from the matrix products is dropped.
     auto fmt = [](double v) {
-        return format_double_canonical(v, 6);
+        return format_double_canonical(std::abs(v) < 1e-9 ? 0.0 : v, 12);
     };
 
     std::string result;
-    if (has_translation) {
+    const double tx = m.m[12], ty = m.m[13], tz = m.m[14];
+    if (std::abs(tx) > 1e-9 || std::abs(ty) > 1e-9 || std::abs(tz) > 1e-9) {
         result = "translate(" + fmt(tx) + ", " + fmt(ty) + ", " +
                  fmt(tz) + ")";
     }
 
-    if (has_rotation) {
-        const double trace = m.m[0] + m.m[5] + m.m[10];
-        const double clamped = std::max(-1.0, std::min(1.0, (trace - 1.0) / 2.0));
-        const double angle_rad = std::acos(clamped);
-        const double angle_deg = angle_rad * 180.0 / kPiLocal;
+    // The antisymmetric part of a rotation is sin(angle) * axis.
+    Vec3 axis{ (m.m[6] - m.m[9]) / 2, (m.m[8] - m.m[2]) / 2,
+               (m.m[1] - m.m[4]) / 2 };
+    const double sine   = std::sqrt(axis.dot(axis));
+    const double cosine = (m.m[0] + m.m[5] + m.m[10] - 1) / 2;
+    const double angle  = std::atan2(sine, cosine);
+    if (angle < 1e-9) return result;
 
-        if (std::abs(angle_deg) > 0.01) {
-            const double s = 2.0 * std::sin(angle_rad);
-            double ax = 0, ay = 0, az = 1;
-            if (std::abs(s) > 1e-6) {
-                ax = (m.m[6] - m.m[9]) / s;
-                ay = (m.m[8] - m.m[2]) / s;
-                az = (m.m[1] - m.m[4]) / s;
-            }
-            result += " rotate(" + fmt(angle_deg) + ", " + fmt(ax) +
-                      ", " + fmt(ay) + ", " + fmt(az) + ")";
+    if (cosine < 0) {
+        // Near half a turn that part vanishes, so read the axis from the
+        // symmetric part, (1 - cos) * axis * axis^T + cos * I, using its
+        // longest column. The sine still tells which way the axis points.
+        const Vec3 columns[] = {
+            { m.m[0] - cosine, (m.m[1] + m.m[4]) / 2, (m.m[2] + m.m[8]) / 2 },
+            { (m.m[1] + m.m[4]) / 2, m.m[5] - cosine, (m.m[6] + m.m[9]) / 2 },
+            { (m.m[2] + m.m[8]) / 2, (m.m[6] + m.m[9]) / 2, m.m[10] - cosine },
+        };
+        Vec3 longest = columns[0];
+        for (const Vec3& c : columns) {
+            if (c.dot(c) > longest.dot(longest)) longest = c;
         }
+        axis = longest.dot(axis) < 0 ? longest * -1.0 : longest;
     }
+    axis = axis.normalized();
 
-    if (!result.empty() && result.front() == ' ') result.erase(0, 1);
+    if (!result.empty()) result += ' ';
+    constexpr double kDegrees = 180.0 / 3.14159265358979323846;
+    result += "rotate(" + fmt(angle * kDegrees) + ", " + fmt(axis.x) + ", " +
+              fmt(axis.y) + ", " + fmt(axis.z) + ")";
     return result;
 }
 
@@ -406,7 +397,7 @@ std::optional<double> parse_interference_tolerance(std::string_view text,
     // No suffix → interpret as document-unit cubed (no conversion).
     if (suffix_part.empty()) return value;
 
-    // Strip trailing `³` (UTF-8 0xC2 0xB3) or `3`. Anything else is
+    // Strip trailing `³` (UTF-8 0xC2 0xB3), `^3` or `3`. Anything else is
     // the linear unit (mm/cm/m/in/ft).
     std::string unit_str(suffix_part);
     if (unit_str.size() >= 2 &&
@@ -418,6 +409,7 @@ std::optional<double> parse_interference_tolerance(std::string_view text,
     } else {
         return std::nullopt;             // suffix without cubed marker
     }
+    if (!unit_str.empty() && unit_str.back() == '^') unit_str.pop_back();
     // Trim again: tolerate "mm ³" by trimming after stripping.
     std::string_view linear_unit = trim_view(unit_str);
 

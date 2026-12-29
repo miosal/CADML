@@ -46,9 +46,15 @@ void validate_mesh(const FlatMesh& mesh, const std::string& part_name) {
 
 }  // namespace
 
+double stl_scale(const Document& doc) {
+    if (spec_version_from_string(doc.meta.version) < kSpecV04) return 1.0;
+    return units_to_mm_scale(doc.meta.units).value_or(1.0);
+}
+
 void write_stl_binary(const FlatEvalResult& result,
                        std::ostream& out,
-                       std::string_view header)
+                       std::string_view header,
+                       double scale)
 {
     // 80-byte header (binary STL spec). Truncate or zero-pad as needed.
     char hdr[80] = {};
@@ -90,9 +96,9 @@ void write_stl_binary(const FlatEvalResult& result,
             const auto i1 = mesh.indices[i * 3 + 1];
             const auto i2 = mesh.indices[i * 3 + 2];
 
-            const Vec3 v0 = mesh.vertices[i0];
-            const Vec3 v1 = mesh.vertices[i1];
-            const Vec3 v2 = mesh.vertices[i2];
+            const Vec3 v0 = mesh.vertices[i0] * scale;
+            const Vec3 v1 = mesh.vertices[i1] * scale;
+            const Vec3 v2 = mesh.vertices[i2] * scale;
 
             // Degenerate triangles (collinear vertices) yield a zero
             // cross product. `normalized()` returns zero in that case
@@ -116,13 +122,14 @@ void write_stl_binary(const FlatEvalResult& result,
 
 void write_stl_binary(const FlatEvalResult& result,
                        const std::filesystem::path& path,
-                       std::string_view header)
+                       std::string_view header,
+                       double scale)
 {
     std::ofstream f(path, std::ios::binary);
     if (!f.is_open()) {
         throw std::runtime_error("cannot open file: " + path.string());
     }
-    write_stl_binary(result, f, header);
+    write_stl_binary(result, f, header, scale);
     // Detect partial writes: ofstream silently swallows disk-full /
     // permission-revoked errors at write() time; the failbit fires
     // when we explicitly close. Without this the user sees exit 0

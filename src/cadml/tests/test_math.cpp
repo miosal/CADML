@@ -192,6 +192,13 @@ TEST(InterferenceTolerance, AsciiCubedSuffix) {
     EXPECT_DOUBLE_EQ(*v, 0.5);
 }
 
+TEST(InterferenceTolerance, CaretCubedSuffix) {
+    EXPECT_NEAR(*parse_interference_tolerance("0.013cm^3", "mm"), 13, 1e-9);
+    EXPECT_NEAR(*parse_interference_tolerance("5 mm ^3", "mm"), 5, 1e-12);
+    EXPECT_FALSE(parse_interference_tolerance("5mm^2", "mm"));
+    EXPECT_FALSE(parse_interference_tolerance("5^3", "mm"));
+}
+
 TEST(InterferenceTolerance, CmCubedConvertsToMm) {
     // 1 cm³ = 1000 mm³.
     auto v = parse_interference_tolerance("1cm\xC2\xB3", "mm");

@@ -335,6 +335,19 @@ TEST(ForUnroller, LoopVariableShadowingParamErrors) {
     EXPECT_NE(r.errors[0].message.find("`r`"), std::string::npos);
 }
 
+TEST(ForUnroller, AListOfValuesIsAsLongAsSteps) {
+    const auto with = [](std::size_t count) {
+        std::string values;
+        for (std::size_t i = 0; i < count; ++i) values += "1 ";
+        return cs("version 0.3\n<part><for var=\"i\" values=\"" + values +
+                  "\"></for><circle r=\"1\"/></part>");
+    };
+    EXPECT_TRUE(with(100'000).ok());
+    const auto r = with(100'001);
+    ASSERT_EQ(r.errors.size(), 1u);
+    EXPECT_NE(r.errors[0].message.find("the limit is 100000"), std::string::npos);
+}
+
 TEST(ForUnroller, LoopVariableDistinctFromParamCompilesClean) {
     auto r = cs(
         "version 0.1\n"
@@ -345,4 +358,160 @@ TEST(ForUnroller, LoopVariableDistinctFromParamCompilesClean) {
         "</for>"
         "</part>");
     EXPECT_TRUE(r.ok()) << (r.errors.empty() ? "" : r.errors[0].message);
+}
+
+// Copies of a long attribute cost memory that the count of elements does
+// not show.
+TEST(UnrollBudget, CopiedTextIsLimitedToo) {
+    const std::string path(9000, '1');
+    const auto with = [&](const std::string& open, const std::string& close) {
+        return cadml::compile::compile_string(
+            "version 0.3\n<part name=\"p\">" + open + "<group><path d=\"" +
+            path + "\"/></group>" + close + "</part>");
+    };
+    const auto loop = with("<for var=\"i\" from=\"0\" to=\"1\" steps=\"50000\">",
+                           "</for>");
+    ASSERT_FALSE(loop.ok());
+    EXPECT_NE(loop.errors[0].message.find("bytes of attributes"), std::string::npos)
+        << loop.errors[0].message;
+    const auto pattern = with(
+        "<pattern type=\"linear\" count=\"9000\" spacing=\"1\">", "</pattern>");
+    ASSERT_FALSE(pattern.ok());
+    EXPECT_NE(pattern.errors[0].message.find("bytes of attributes"),
+              std::string::npos) << pattern.errors[0].message;
+}
+
+// ─── Values, counts and bounds that used to pass unnoticed ──────────
+
+namespace {
+
+std::string looped(const std::string& version, const std::string& loop,
+                   const std::string& body = "<extrude height=\"1\">"
+                                             "<circle r=\"{i}\"/></extrude>") {
+    return "version " + version + "\n<part name=\"p\"><for var=\"i\" " + loop +
+           ">" + body + "</for></part>";
+}
+
+}  // namespace
+
+TEST(ForUnroller, ValuesThatStartAsNumbersMustBeNumbers) {
+    for (const char* values : { "1,2,3", "1mm 2mm", "0x10" }) {
+        const auto loop = "values=\"" + std::string(values) + "\"";
+        const auto now = cs(looped("0.4", loop));
+        ASSERT_EQ(now.errors.size(), 1u) << values;
+        EXPECT_NE(now.errors[0].message.find("<for values>: `"),
+                  std::string::npos);
+        EXPECT_NE(now.errors[0].message.find("separated by spaces"),
+                  std::string::npos);
+
+        // An older file keeps what was read of each value.
+        const auto older = cs(looped("0.3", loop));
+        ASSERT_TRUE(older.ok()) << values;
+        EXPECT_EQ(older.warnings.size(), values[1] == 'm' ? 2u : 1u);
+        EXPECT_NE(older.flat_text.find(values[0] == '0' ? "r=\"0\"" : "r=\"1\""),
+                  std::string::npos) << older.flat_text;
+    }
+    // Text is still a value.
+    EXPECT_TRUE(cs(looped("0.4", "values=\"nw se +x -1.5 .5\"",
+                          "<group id=\"c-{i}\"/>")).ok());
+}
+
+TEST(ForUnroller, AnExpressionInBracesIsOneValue) {
+    const auto file = [](const std::string& version, const std::string& values) {
+        return "version " + version + "\nparam a = 30\nparam b = 10\n"
+               "<part name=\"p\"><for var=\"h\" values=\"" + values + "\">"
+               "<extrude height=\"{h}\"><rect width=\"{h * 2}\" height=\"1\"/>"
+               "</extrude></for></part>";
+    };
+    const auto r = cs(file("0.4", "5 {a - b}"));
+    ASSERT_TRUE(r.ok()) << r.errors[0].message;
+    for (const char* text : { "height=\"5\"", "height=\"{a - b}\"",
+                              "width=\"{5 * 2}\"", "width=\"{(a - b) * 2}\"" }) {
+        EXPECT_NE(r.flat_text.find(text), std::string::npos) << r.flat_text;
+    }
+    // Without braces it is no value; a param's name is one.
+    for (const char* bad : { "a+b", "5-3", "b*2", "{a}{b}", "x{a}", "{a - b" }) {
+        const auto now = cs(file("0.4", bad));
+        ASSERT_EQ(now.errors.size(), 1u) << bad;
+        EXPECT_NE(now.errors[0].message.find("<for values>"), std::string::npos);
+    }
+    EXPECT_NE(cs(file("0.4", "a+b")).errors[0].message.find("`{a+b}`"),
+              std::string::npos);
+    EXPECT_TRUE(cs(file("0.4", "a b")).ok());
+
+    // An older file keeps its reading and is told.
+    const auto older = cs(file("0.3", "a+b"));
+    ASSERT_TRUE(older.ok());
+    EXPECT_EQ(older.warnings.size(), 1u);
+    EXPECT_NE(older.flat_text.find("{a+b * 2}"), std::string::npos);
+    const auto split = cs(file("0.3", "5 {a - b}"));
+    ASSERT_FALSE(split.warnings.empty());
+    EXPECT_NE(split.warnings[0].message.find("separate values"), std::string::npos);
+}
+
+TEST(ForUnroller, ArithmeticInANameIsWorkedOut) {
+    const auto body = "<group id=\"g{i - 1}\"><group id=\"h{i * k}\"/></group>";
+    const auto file = [&](const std::string& text) {
+        return "version 0.4\nparam k = 10\n<part name=\"p\">"
+               "<for var=\"i\" from=\"1\" to=\"2\" steps=\"2\">" + text +
+               "<extrude height=\"1\"><circle r=\"1\"/></extrude></for></part>";
+    };
+    const auto r = cs(file(body));
+    ASSERT_TRUE(r.ok()) << r.errors[0].message;
+    for (const char* id : { "\"g0\"", "\"g1\"", "\"h10\"", "\"h20\"" }) {
+        EXPECT_NE(r.flat_text.find(id), std::string::npos) << r.flat_text;
+    }
+    const auto half = cs(file("<group id=\"g{i / 2}\"/>"));
+    ASSERT_EQ(half.errors.size(), 1u);
+    EXPECT_NE(half.errors[0].message.find("whole number, and it is 0.5"),
+              std::string::npos) << half.errors[0].message;
+}
+
+TEST(ForUnroller, InnerLoopIsBoundedByTheOuterVariable) {
+    const auto r = cs(looped("0.4", "from=\"1\" to=\"3\" steps=\"3\"",
+        "<for var=\"j\" from=\"1\" to=\"{i}\" steps=\"{i}\">"
+        "<extrude height=\"1\"><circle r=\"{i * 10 + j}\"/></extrude></for>"));
+    ASSERT_TRUE(r.ok()) << r.errors[0].message;
+    EXPECT_EQ(count_substr(r.flat_text, "<circle"), 6u);
+    for (const char* radius : { "{1 * 10 + 1}", "{3 * 10 + 3}" }) {
+        EXPECT_NE(r.flat_text.find(radius), std::string::npos) << radius;
+    }
+}
+
+TEST(ForUnroller, InnerLoopOverTheSameNameHidesTheOuter) {
+    const auto r = cs(looped("0.4", "values=\"7 8\"",
+        "<for var=\"i\" values=\"1 2\"><extrude height=\"1\"><circle r=\"{i}\"/>"
+        "</extrude></for>"));
+    ASSERT_TRUE(r.ok()) << r.errors[0].message;
+    EXPECT_EQ(count_substr(r.flat_text, "r=\"1\""), 2u);
+    EXPECT_EQ(r.flat_text.find("r=\"7\""), std::string::npos);
+}
+
+TEST(ForUnroller, StepsThatAreNotAWholeNumber) {
+    const auto now = cs(looped("0.4", "from=\"0\" to=\"1\" steps=\"2.5\""));
+    ASSERT_EQ(now.errors.size(), 1u);
+    EXPECT_EQ(now.errors[0].message,
+              "<for steps> is `2.5`, which is not a whole number");
+    const auto older = cs(looped("0.3", "from=\"0\" to=\"1\" steps=\"2.5\""));
+    ASSERT_TRUE(older.ok());
+    EXPECT_EQ(older.warnings.size(), 1u);
+    EXPECT_EQ(count_substr(older.flat_text, "<circle"), 2u);
+    // What a division leaves is no fraction.
+    EXPECT_TRUE(cs(looped("0.4", "from=\"0\" to=\"1\" steps=\"{0.3 / 0.1}\"")).ok());
+
+    const auto zero = cs(looped("0.3", "from=\"0\" to=\"1\" steps=\"0\""));
+    ASSERT_EQ(zero.errors.size(), 1u);
+    EXPECT_EQ(zero.errors[0].message,
+              "<for steps> is `0`; it must be a whole number from 1 to 100000");
+}
+
+TEST(ForUnroller, AScriptCallInABoundSaysWhatToWrite) {
+    const auto r = cs(
+        "version 0.4\n<script>function cnt() return 3 end</script>\n" +
+        looped("0.4", "from=\"1\" to=\"{cnt()}\" steps=\"{cnt()}\"").substr(12));
+    ASSERT_FALSE(r.ok());
+    EXPECT_NE(r.errors[0].message.find("unknown function: cnt. A script cannot"
+                                       " be called here: give its result to a"
+                                       " param"), std::string::npos)
+        << r.errors[0].message;
 }

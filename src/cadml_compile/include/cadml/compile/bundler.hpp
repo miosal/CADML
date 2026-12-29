@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace cadml::compile {
@@ -36,6 +37,11 @@ struct CompileOptions {
     // `cadml_compile --strip-sources` sets this false for production
     // payloads where source mapping is not needed (spec §10.8).
     bool include_source_map = true;
+
+    // Values for frontmatter params of the entry file, as name and
+    // expression, used in place of the ones the file gives. A name the
+    // file does not declare is an error; `min` and `max` still apply.
+    std::vector<std::pair<std::string, std::string>> params;
 };
 
 struct [[nodiscard]] CompileResult {

@@ -350,3 +350,65 @@ TEST(Serializer, UntexturedPartEmitsNoTextureAttributes) {
     auto s = serialize(p.document);
     EXPECT_EQ(s.find("texture"), std::string::npos) << s;
 }
+
+// ─── Compiler output ────────────────────────────────────────────────
+
+TEST(Serializer, CompiledOutputSaysSoAndReadsBackTheSame) {
+    const std::string flat =
+        "version 0.4.0\ncompiled\n\n"
+        "<sources>\n  <source id=\"0\" path=\"a.cadml\" hash=\"abc\"/>\n</sources>\n"
+        "<part name=\"p\" src=\"0:3:1\">\n"
+        "  <group src=\"0:4:3\" iteration=\"2\">\n"
+        "    <stl data=\"AAAA\" src=\"0:5:5\"/>\n"
+        "  </group>\n"
+        "</part>\n";
+    const auto doc = parse(flat);
+    ASSERT_TRUE(doc.ok()) << doc.errors[0].message;
+    SerializeOptions opts;
+    opts.include_source_map = true;
+    EXPECT_EQ(serialize(doc.document, opts), flat);
+
+    // Without the source map the marker stays, so the file is still
+    // known to be compiler output.
+    const auto stripped = serialize(doc.document);
+    EXPECT_NE(stripped.find("version 0.4.0\ncompiled\n"), std::string::npos);
+    EXPECT_EQ(stripped.find("src="), std::string::npos);
+    EXPECT_TRUE(parse(stripped).document.meta.compiled);
+}
+
+TEST(Serializer, ControlCharactersAreNotWritten) {
+    Document doc;
+    doc.meta.version = "0.4.0";
+    doc.meta.description = "a\x1b[2Jb";
+    Node part;
+    part.type = NodeType::Part;
+    PartAttrs attrs;
+    attrs.name = "p\x07q";
+    attrs.texture.src = "line one\nline\ttwo";
+    part.attrs = attrs;
+    doc.nodes.push_back(part);
+    Node script;
+    script.type = NodeType::Script;
+    ScriptAttrs sa;
+    sa.source = "-- \x1b]0;title\x07\nreturn 1\n";
+    script.attrs = sa;
+    doc.nodes.push_back(script);
+    doc.nodes[0].next_sibling = 1;
+    SourceFile sf;
+    sf.path = "a.cadml";
+    sf.hash = "\"/><part name=\"x";
+    doc.source_files.push_back(sf);
+
+    SerializeOptions opts;
+    opts.include_source_map = true;
+    const auto text = serialize(doc, opts);
+    for (const char c : text) {
+        const auto u = static_cast<unsigned char>(c);
+        EXPECT_TRUE(u >= 0x20 || c == '\n') << static_cast<int>(u);
+    }
+    // Line breaks in a value survive as references.
+    EXPECT_NE(text.find("texture=\"line one&#10;line&#9;two\""), std::string::npos);
+    // A hash cannot close its attribute.
+    EXPECT_NE(text.find("hash=\"&quot;/&gt;&lt;part name=&quot;x\""),
+              std::string::npos);
+}

@@ -223,16 +223,16 @@ TEST(SpecVersion, ToStringRendersMajorMinor) {
 
 // ─── Spec 0.3 (texture attributes) ───────────────────────────────────
 
-TEST(SpecVersion, Spec03IsTheLatestKnownVersion) {
-    // `texture*` attributes (spec §5.1) are gated on 0.3; the constant
+TEST(SpecVersion, Spec04IsTheLatestKnownVersion) {
+    // `texture*` attributes (spec §5.1) are gated on 0.4; the constant
     // every acceptance / pinning check derives from must name it.
-    EXPECT_EQ(kSpecLatest, kSpecV03);
-    EXPECT_LT(kSpecV02, kSpecV03);
-    EXPECT_EQ(spec_version_from_string("0.3"),     kSpecV03);
-    EXPECT_EQ(spec_version_from_string("0.3.1"),   kSpecV03);
-    EXPECT_EQ(spec_version_parse_strict("0.3"),    kSpecV03);
-    EXPECT_EQ(spec_version_parse_strict("0.3.0"),  kSpecV03);
-    EXPECT_EQ(to_string(kSpecV03), "0.3");
+    EXPECT_EQ(kSpecLatest, kSpecV04);
+    EXPECT_LT(kSpecV02, kSpecV04);
+    EXPECT_EQ(spec_version_from_string("0.4"),     kSpecV04);
+    EXPECT_EQ(spec_version_from_string("0.4.1"),   kSpecV04);
+    EXPECT_EQ(spec_version_parse_strict("0.4"),    kSpecV04);
+    EXPECT_EQ(spec_version_parse_strict("0.4.0"),  kSpecV04);
+    EXPECT_EQ(to_string(kSpecV04), "0.4");
 }
 
 TEST(SpecVersion, Spec03AddsNoReservedElementNames) {

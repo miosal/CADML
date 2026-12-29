@@ -9,6 +9,7 @@
 #include <cadml/expression.hpp>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <queue>
 #include <string>
@@ -27,11 +28,32 @@ void push_error(std::vector<CompileError>& errors_out,
     errors_out.push_back({ cat, std::move(msg), src });
 }
 
+// What the assemblies of one document share.
+struct Solver {
+    Document&           doc;
+    const ParamsByFile& scopes;
+    const Modules&      modules;
+    Diagnostics         out;
+    // Where each instance of a compiled assembly sits in it, by its <group>.
+    std::unordered_map<std::uint32_t, Mat4> placed;
+    // Assemblies being compiled now: an import cycle must not recurse.
+    std::unordered_set<std::uint32_t> open;
+};
+
+void compile_one_assembly(Solver& s, std::uint32_t asm_idx);
+
 // ─── Find the def for an instance ────────────────────────────────────
 
-std::int64_t find_def_idx(const Document& doc, const std::string& name) {
-    auto it = doc.defs.find(name);
-    if (it == doc.defs.end()) return -1;
+// An imported assembly is compiled first, so that its instances have
+// their places.
+std::int64_t find_def_idx(Solver& s, const std::string& name) {
+    auto it = s.doc.defs.find(name);
+    if (it == s.doc.defs.end()) return -1;
+    if (s.doc.nodes[it->second].type == NodeType::Assembly &&
+        !s.open.count(it->second)) {
+        compile_one_assembly(s, it->second);
+        it = s.doc.defs.find(name);
+    }
     return static_cast<std::int64_t>(it->second);
 }
 
@@ -46,41 +68,28 @@ struct ResolvedPort {
 };
 
 // Evaluate `<port>` children of the def, producing numeric positions.
-// `extra_params` are instance-specific overrides layered on top of
-// entry-file params + def-level <param> children (which were hoisted by
-// import resolution).
+// The def sees its own file's params, its own <param> children, and the
+// RESULTS of the instance's overrides. Override expressions themselves
+// evaluate in the scope of `caller_idx`, the node holding the instance.
 std::vector<ResolvedPort> collect_ports(
-    const Document& doc, std::uint32_t def_idx,
-    const std::vector<ParamDecl>& entry_params,
+    const Document& doc, std::uint32_t def_idx, std::uint32_t caller_idx,
+    const ParamsByFile& scopes, const Modules& modules,
     const std::unordered_map<std::string, std::string>& extra_params,
-    std::vector<CompileError>& errors_out)
+    Diagnostics diagnostics)
 {
     std::vector<ResolvedPort> out;
 
-    // Build the eval scope: entry params first, then the def's own
-    // <param> children, then instance overrides.
-    ExpressionEvaluator e;
-    auto eval_into_scope = [&](const std::string& name,
-                                const std::string& expr) {
-        std::vector<ExpressionError> errs;
-        auto v = e.evaluate_number(expr, {}, errs);
-        if (v) e.set_param(name, *v);
-    };
-
-    for (const auto& p : entry_params) {
-        eval_into_scope(p.name, p.value_expr);
-    }
-    // Def's <param> children (from hoisted imports).
-    for (auto& child : doc.children(def_idx)) {
-        if (child.dead) continue;
-        if (child.type != NodeType::Param) continue;
-        const auto& pa = std::get<ParamAttrs>(child.attrs);
-        eval_into_scope(pa.name, pa.value_expr);
-    }
-    // Instance-specific overrides last.
+    // Build the eval scope: file params, then <param> children, with
+    // instance overrides in place of their defaults.
+    auto caller = scope_of(doc, caller_idx, scopes);
+    std::unordered_map<std::string, double> overrides;
     for (const auto& [name, expr] : extra_params) {
-        eval_into_scope(name, expr);
+        std::vector<ExpressionError> errs;
+        if (auto v = caller.evaluate_number(expr, {}, errs)) {
+            overrides[name] = *v;
+        }
     }
+    auto e = scope_of(doc, def_idx, scopes, overrides);
 
     for (auto& child : doc.children(def_idx)) {
         if (child.dead) continue;
@@ -91,47 +100,32 @@ std::vector<ResolvedPort> collect_ports(
         rp.name = pa.name;
         rp.source = child.source;
 
-        std::vector<ExpressionError> errs;
-        auto pos = e.evaluate_vector(pa.position_expr, child.source, errs);
-        if (!pos) {
-            push_error(errors_out, CompileError::Composition,
-                "port `" + pa.name + "`: invalid `position` (" +
-                pa.position_expr + ")", child.source);
-            continue;
+        // A port that cannot be read stays, so that nothing calls it missing.
+        const auto read = [&](const char* name, const std::string& expr,
+                              Vec3 otherwise) {
+            std::vector<ExpressionError> errs;
+            if (const auto v = e.evaluate_vector(expr, child.source, errs)) return *v;
+            push_error(diagnostics.errors, CompileError::Composition,
+                "port `" + pa.name + "`: invalid `" + name + "` (" + expr + ")",
+                child.source);
+            return otherwise;
+        };
+        rp.position = read("position", pa.position_expr, {});
+        rp.normal   = read("normal", pa.normal_expr, { 0, 0, 1 });
+        if (rp.normal.length() == 0) {
+            report_by_version(diagnostics, modules, module_of(modules, child),
+                CompileError::Composition, "port `" + pa.name + "`: `normal`"
+                " comes to 0 0 0, which is no direction", child.source);
         }
-        rp.position = *pos;
-
-        auto nrm = e.evaluate_vector(pa.normal_expr, child.source, errs);
-        if (!nrm) {
-            push_error(errors_out, CompileError::Composition,
-                "port `" + pa.name + "`: invalid `normal` (" +
-                pa.normal_expr + ")", child.source);
-            continue;
-        }
-        rp.normal = *nrm;
 
         if (pa.up_expr.empty()) {
-            // Per spec / implementation-notes.md §11: a <port> without
-            // `up` leaves one rotational DOF unconstrained, which is
-            // never what the user wants in an assembly context. Be
-            // loud about it rather than silently picking a default
-            // that drifts mate orientations.
-            push_error(errors_out, CompileError::Composition,
-                "port `" + pa.name + "` is missing required `up` "
-                "attribute. A port needs position + normal + up to "
-                "fully constrain mating orientation. (Pick `up` as "
-                "any unit vector orthogonal to `normal`.)",
-                child.source);
-            continue;
+            // As for a sketch (spec §5.2): +z laid into the port's plane,
+            // or +y when the normal runs along z.
+            const Vec3 n = rp.normal.normalized();
+            rp.up = Vec3{0, 0, 1} - n * n.z;
+            if (std::abs(n.z) > 1 - 1e-9) rp.up = Vec3{0, 1, 0};
         } else {
-            auto up = e.evaluate_vector(pa.up_expr, child.source, errs);
-            if (!up) {
-                push_error(errors_out, CompileError::Composition,
-                    "port `" + pa.name + "`: invalid `up` (" +
-                    pa.up_expr + ")", child.source);
-                continue;
-            }
-            rp.up = *up;
+            rp.up = read("up", pa.up_expr, { 0, 1, 0 });
         }
 
         out.push_back(rp);
@@ -149,120 +143,99 @@ const ResolvedPort* find_port(const std::vector<ResolvedPort>& ports,
 
 // ─── Dotted port-path resolution (sub-assembly traversal) ────────────
 //
-// `at="a.b.c"` on a child of an outer assembly means: starting from the
-// parent instance's def, walk through nested Instance children matching
-// the leading segments by id (or auto-id == ref_name), then look up the
-// trailing segment as a port name on the deepest def. Today we only
-// descend through BARE sub-instances (no own at/port mating), so each
-// step contributes identity to the placement and the leaf port's
-// def-local position is the answer. Mating sub-instances would require
-// pre-solving their placements (and an accumulated Mat4 transform);
-// that's deferred.
+// `at="a.b.c"` means: starting from an instance's def, walk through the
+// instances named by the leading segments (by id, or by tag when there is
+// none), then look the last segment up as a port of the deepest def. An
+// instance of a compiled assembly sits in a <group> at its solved place; a
+// bare instance in a <def> sits at identity. The port comes back in the
+// frame of the def the walk started from.
 std::optional<ResolvedPort> resolve_dotted_port(
-    const Document& doc,
+    Solver& s,
     std::int64_t def_root_idx,
     const std::vector<std::string>& segments,
-    const std::vector<ParamDecl>& entry_params,
-    SourceRange src,
-    std::vector<CompileError>& errors_out)
+    std::uint32_t caller_idx,
+    SourceRange src)
 {
     if (def_root_idx < 0 || segments.empty()) return std::nullopt;
+    const Document& doc = s.doc;
 
-    // Locate sub-instance child of `current_def` whose id (or auto-id
-    // derived from ref_name when id is absent) equals `segment_id`.
+    struct Step { std::int64_t inst = -1; Mat4 place = Mat4::identity(); };
     auto find_subinst = [&](std::uint32_t current_def, const std::string& seg_id)
-        -> std::int64_t {
+        -> Step {
         for (auto& child : doc.children(current_def)) {
             if (child.dead) continue;
+            const auto idx = static_cast<std::uint32_t>(&child - &doc.nodes[0]);
+            if (child.type == NodeType::Group) {
+                const auto at = s.placed.find(idx);
+                if (at != s.placed.end() &&
+                    std::get<GroupAttrs>(child.attrs).id == seg_id) {
+                    return { child.first_child, at->second };
+                }
+            }
             if (child.type != NodeType::Instance) continue;
             const auto& ia = std::get<InstanceAttrs>(child.attrs);
-            const std::string id = ia.id.empty() ? ia.ref_name : ia.id;
-            if (id == seg_id) {
-                return static_cast<std::int64_t>(&child - &doc.nodes[0]);
-            }
+            if ((ia.id.empty() ? ia.tag() : ia.id) == seg_id) return { idx, {} };
         }
-        return -1;
+        return {};
     };
 
     auto current_def = static_cast<std::uint32_t>(def_root_idx);
+    Mat4 place = Mat4::identity();
     // Track the deepest sub-instance encountered: its param_overrides are
     // what bind into the leaf def's port-expression scope, NOT the outer
     // caller's overrides (which apply to a different def).
-    const std::unordered_map<std::string, std::string>* leaf_overrides = nullptr;
-
-    // Inside an imported def, sub-instances' tag names (`ref_name`) are
-    // local to that def's namespace. The host's def index keys them as
-    // "<containing-def>.<local-name>". Resolve by trying the qualified
-    // name first, then the bare name (for entry-file local defs).
-    auto qualified_def_lookup = [&](std::uint32_t containing_def,
-                                      const std::string& ref_name) -> std::int64_t {
-        const auto& cn = doc.nodes[containing_def];
-        std::string prefix;
-        if (cn.type == NodeType::Def) {
-            prefix = std::get<DefAttrs>(cn.attrs).name;
-        } else if (cn.type == NodeType::Part) {
-            prefix = std::get<PartAttrs>(cn.attrs).name;
-        }
-        if (!prefix.empty()) {
-            const auto qualified = prefix + "." + ref_name;
-            const auto idx = find_def_idx(doc, qualified);
-            if (idx >= 0) return idx;
-        }
-        return find_def_idx(doc, ref_name);
-    };
+    std::unordered_map<std::string, std::string> leaf_overrides;
 
     // Walk all but the last segment, descending one Instance per step.
     for (std::size_t i = 0; i + 1 < segments.size(); ++i) {
-        const auto sub_node_idx = find_subinst(current_def, segments[i]);
-        if (sub_node_idx < 0) {
-            push_error(errors_out, CompileError::Composition,
+        const auto step = find_subinst(current_def, segments[i]);
+        if (step.inst < 0) {
+            push_error(s.out.errors, CompileError::Composition,
                 "dotted port path: cannot find sub-instance `" + segments[i] +
                 "` inside def", src);
             return std::nullopt;
         }
-        const auto& sub_node = doc.nodes[sub_node_idx];
-        const auto& sub_ia = std::get<InstanceAttrs>(sub_node.attrs);
-
-        // Bare sub-instances only — mating sub-instances would require
-        // pre-solving their placement, which the bundler doesn't do.
+        // Copied: compiling the next def below may move the nodes.
+        const auto sub_ia = std::get<InstanceAttrs>(doc.nodes[step.inst].attrs);
         if (!sub_ia.at.empty() || !sub_ia.port.empty()) {
-            push_error(errors_out, CompileError::Composition,
+            push_error(s.out.errors, CompileError::Composition,
                 "dotted port path: sub-instance `" + segments[i] +
-                "` has at/port mating; nested mating-driven traversal is"
-                " not yet supported", src);
+                "` is mated inside a <def>; only an <assembly> places"
+                " mated instances", src);
             return std::nullopt;
         }
 
-        const auto next_def_idx = qualified_def_lookup(current_def, sub_ia.ref_name);
+        const auto next_def_idx = find_def_idx(s, sub_ia.ref_name);
         if (next_def_idx < 0) {
-            push_error(errors_out, CompileError::Composition,
+            push_error(s.out.errors, CompileError::Composition,
                 "dotted port path: sub-instance `" + segments[i] +
                 "` references unknown def `" + sub_ia.ref_name + "`", src);
             return std::nullopt;
         }
-        leaf_overrides = &sub_ia.param_overrides;
+        leaf_overrides = sub_ia.param_overrides;
+        const double scale = import_scale(s.modules,
+            module_of(s.modules, doc.nodes[next_def_idx]),
+            module_of(s.modules, doc.nodes[current_def]));
+        place = place * step.place * Mat4::scaling(scale, scale, scale);
+        caller_idx = current_def;
         current_def = static_cast<std::uint32_t>(next_def_idx);
     }
 
     // Terminal segment is a port name on the deepest def.
-    static const std::unordered_map<std::string, std::string> kEmpty;
-    auto leaf_ports = collect_ports(doc, current_def, entry_params,
-                                      leaf_overrides ? *leaf_overrides : kEmpty,
-                                      errors_out);
+    auto leaf_ports = collect_ports(doc, current_def, caller_idx, s.scopes,
+                                    s.modules, leaf_overrides, s.out);
     const auto* leaf = find_port(leaf_ports, segments.back());
     if (!leaf) {
-        push_error(errors_out, CompileError::Composition,
+        push_error(s.out.errors, CompileError::Composition,
             "dotted port path: port `" + segments.back() +
             "` not found on terminal def", src);
         return std::nullopt;
     }
 
-    ResolvedPort out;
-    out.name     = leaf->name;
-    out.position = leaf->position;
-    out.normal   = leaf->normal;
-    out.up       = leaf->up;
-    out.source   = leaf->source;
+    ResolvedPort out = *leaf;
+    out.position = place.transform_point(leaf->position);
+    out.normal   = place.transform_direction(leaf->normal);
+    out.up       = place.transform_direction(leaf->up);
     return out;
 }
 
@@ -290,21 +263,63 @@ struct InstanceInfo {
                                              // UINT32_MAX if top-level
     std::unordered_map<std::string, std::string> param_overrides;
     SourceRange              source;
+    // The <group>s with a transform around it, outermost first. They place
+    // it, so it takes no part in mates.
+    std::vector<std::uint32_t> frames;
 };
 
-// Recursively collect instances within an assembly subtree, building
-// parent links between mating instances and assigning auto-ids.
-void collect_instances(const Document& doc, std::uint32_t parent_xml,
-                        std::uint32_t parent_inst,
-                        std::vector<InstanceInfo>& out,
-                        std::unordered_map<std::string, int>& id_counters)
+// Ids written on the instances of an assembly, each with its first use.
+void collect_explicit_ids(const Document& doc, std::uint32_t parent_xml,
+                           std::vector<std::pair<std::string, SourceRange>>& out)
 {
     for (auto& child : doc.children(parent_xml)) {
         if (child.dead) continue;
-        if (child.type != NodeType::Instance) continue;
+        if (child.type == NodeType::Instance) {
+            const auto& id = std::get<InstanceAttrs>(child.attrs).id;
+            if (!id.empty()) out.emplace_back(id, child.source);
+        } else if (child.type != NodeType::Group) {
+            continue;
+        }
+        collect_explicit_ids(doc, static_cast<std::uint32_t>(&child - &doc.nodes[0]),
+                             out);
+    }
+}
+
+// Recursively collect instances within an assembly subtree, building
+// parent links between mating instances and assigning auto-ids. `taken`
+// starts as the ids the author wrote; a generated id steps past them.
+// A <group>, which is also what a <for> or <pattern> has become, is looked
+// into. `stray` gets every other element: an assembly draws nothing itself.
+struct Collected {
+    std::vector<InstanceInfo>            instances;
+    std::unordered_map<std::string, int> id_counters;
+    std::unordered_set<std::string>      taken;
+    std::vector<std::uint32_t>           stray;
+};
+
+void collect_instances(const Document& doc, std::uint32_t parent_xml,
+                        std::uint32_t parent_inst,
+                        const std::vector<std::uint32_t>& frames,
+                        Collected& out)
+{
+    for (auto& child : doc.children(parent_xml)) {
+        if (child.dead) continue;
+        const auto child_idx = static_cast<std::uint32_t>(&child - &doc.nodes[0]);
+        if (child.type == NodeType::Group) {
+            auto inner = frames;
+            if (!std::get<GroupAttrs>(child.attrs).transform.empty()) {
+                inner.push_back(child_idx);
+            }
+            collect_instances(doc, child_idx, parent_inst, inner, out);
+            continue;
+        }
+        if (child.type != NodeType::Instance) {
+            if (child.type != NodeType::Connect && child.type != NodeType::Port &&
+                child.type != NodeType::Param) out.stray.push_back(child_idx);
+            continue;
+        }
 
         const auto& ia = std::get<InstanceAttrs>(child.attrs);
-        const auto child_idx = static_cast<std::uint32_t>(&child - &doc.nodes[0]);
 
         InstanceInfo info;
         info.node_idx = child_idx;
@@ -314,21 +329,24 @@ void collect_instances(const Document& doc, std::uint32_t parent_xml,
         info.parent_inst = parent_inst;
         info.param_overrides = ia.param_overrides;
         info.source = child.source;
+        info.frames = frames;
 
         // ID: explicit, or counter-suffixed alias name (stable per file).
         if (!ia.id.empty()) {
             info.id = ia.id;
         } else {
-            const int n = id_counters[ia.ref_name]++;
-            info.id = (n == 0) ? ia.ref_name
-                                : ia.ref_name + "#" + std::to_string(n + 1);
+            do {
+                const int n = out.id_counters[ia.tag()]++;
+                info.id = (n == 0) ? ia.tag()
+                                    : ia.tag() + "#" + std::to_string(n + 1);
+            } while (!out.taken.insert(info.id).second);
         }
 
-        const auto inst_idx = static_cast<std::uint32_t>(out.size());
-        out.push_back(std::move(info));
+        const auto inst_idx = static_cast<std::uint32_t>(out.instances.size());
+        out.instances.push_back(std::move(info));
 
         // Recurse into the instance's body for nested mating instances.
-        collect_instances(doc, child_idx, inst_idx, out, id_counters);
+        collect_instances(doc, child_idx, inst_idx, {}, out);
     }
 }
 
@@ -349,11 +367,14 @@ struct Connect {
 
 namespace {
 
-void compile_one_assembly(Document& doc, std::uint32_t asm_idx,
-                            const std::vector<ParamDecl>& entry_params,
-                            std::vector<CompileError>& errors_out,
-                            std::vector<CompileError>& warnings_out)
+void compile_one_assembly(Solver& s, std::uint32_t asm_idx)
 {
+    Document& doc = s.doc;
+    const ParamsByFile& scopes = s.scopes;
+    auto& errors_out = s.out.errors;
+    auto& warnings_out = s.out.warnings;
+    s.open.insert(asm_idx);
+
     const auto asm_source = doc.nodes[asm_idx].source;
     const auto asm_attrs = std::get<AssemblyAttrs>(doc.nodes[asm_idx].attrs);
     const std::string asm_name =
@@ -365,35 +386,34 @@ void compile_one_assembly(Document& doc, std::uint32_t asm_idx,
     };
 
     // 1. Collect all instances with auto-id assignment.
-    std::vector<InstanceInfo> instances;
-    std::unordered_map<std::string, int> id_counters;
-    collect_instances(doc, asm_idx, UINT32_MAX, instances, id_counters);
-
-    if (instances.empty()) {
-        // Empty assembly — emit empty <part> and mark the assembly dead.
-        Node part_node;
-        part_node.type = NodeType::Part;
-        PartAttrs pa; pa.name = asm_name;
-        part_node.attrs = pa;
-        part_node.parent = doc.nodes[asm_idx].parent;
-        part_node.source = asm_source;
-        const auto part_idx = static_cast<std::uint32_t>(doc.nodes.size());
-        doc.nodes.push_back(part_node);
-        std::uint32_t synthetic_head = NO_NODE;
-        for (std::uint32_t i = 0; i < doc.nodes.size(); ++i) {
-            if (doc.nodes[i].parent == NO_NODE && !doc.nodes[i].dead) {
-                synthetic_head = i; break;
-            }
-        }
-        std::uint32_t* hp =
-            (doc.nodes[asm_idx].parent == NO_NODE) ? &synthetic_head : nullptr;
-        const auto anchor = unlink_from_parent(doc, asm_idx, hp);
-        const auto following = doc.nodes[asm_idx].next_sibling;
-        splice_after(doc, doc.nodes[asm_idx].parent, hp, anchor,
-                      part_idx, part_idx, following);
-        doc.nodes[asm_idx].dead = true;
-        return;
+    std::vector<std::pair<std::string, SourceRange>> written;
+    collect_explicit_ids(doc, asm_idx, written);
+    Collected found;
+    const auto asm_file = module_of(s.modules, doc.nodes[asm_idx]);
+    for (const auto& [id, source] : written) {
+        if (found.taken.insert(id).second) continue;
+        report_by_version(s.out, s.modules, asm_file, CompileError::Composition,
+            "instance id `" + id + "` is used twice in assembly `" + asm_name +
+            "`; give each instance its own id", source);
     }
+    collect_instances(doc, asm_idx, UINT32_MAX, {}, found);
+    const auto& instances = found.instances;
+    for (const auto idx : found.stray) {
+        report_by_version(s.out, s.modules, asm_file, CompileError::Composition,
+            "<" + std::string(builtin_name_from_node_type(doc.nodes[idx].type)) + "> in"
+            " assembly `" + asm_name + "` is not drawn: an assembly holds"
+            " instances only. Put the solid in a <part> or <def> and place"
+            " an instance of it", doc.nodes[idx].source);
+    }
+    // A transform and a mate would both say where the instance goes.
+    auto placed_by_group = [&](std::uint32_t i, SourceRange src) {
+        if (instances[i].frames.empty()) return false;
+        fail("instance `" + instances[i].id + "` is placed by the transform"
+              " of the <group> or <pattern> around it, so it cannot take part"
+              " in a mate; move it out of there to mate it, or place what"
+              " mates with it by a transform too", src);
+        return true;
+    };
 
     // Build id → instance index map (for connect resolution).
     std::unordered_map<std::string, std::uint32_t> id_map;
@@ -406,28 +426,38 @@ void compile_one_assembly(Document& doc, std::uint32_t asm_idx,
     for (std::uint32_t i = 0; i < instances.size(); ++i) {
         const auto& inst = instances[i];
         if (inst.at.empty() && inst.port.empty()) continue;
+        if (placed_by_group(i, inst.source)) continue;
         if (inst.at.empty() || inst.port.empty()) {
             fail("instance `" + inst.id +
                   "` requires both `at` and `port` (or neither) for mating",
                   inst.source);
             continue;
         }
-        if (inst.parent_inst == UINT32_MAX) {
-            fail("mating instance `" + inst.id +
-                  "` (with at/port) cannot appear at the top level of"
-                  " <assembly>; it must be nested under a parent instance",
-                  inst.source);
-            continue;
-        }
         Connect c;
         c.inst_a = i;
         c.port_a = inst.port;
-        c.inst_b = inst.parent_inst;
-        // The `at` may be a dotted path for sub-assembly reach (e.g.
-        // "plate-bottom.top"). Dotted resolution happens after step 4
-        // once each instance's def-local ports are computed.
-        c.port_b = inst.at;
         c.source = inst.source;
+        if (inst.parent_inst != UINT32_MAX) {
+            // The `at` may be a dotted path for sub-assembly reach (e.g.
+            // "plate-bottom.top"). Dotted resolution happens after step 4
+            // once each instance's def-local ports are computed.
+            c.inst_b = inst.parent_inst;
+            c.port_b = inst.at;
+        } else {
+            // Not nested: `at` starts with the id of the instance it mates to.
+            const auto dot = inst.at.find('.');
+            const auto to = id_map.find(inst.at.substr(0, dot));
+            if (dot == std::string::npos || to == id_map.end() || to->second == i) {
+                fail("mating instance `" + inst.id + "` at the top level of"
+                      " <assembly> must say which instance it mates to:"
+                      " at=\"<instance id>.<port>\", or nest it under that"
+                      " instance", inst.source);
+                continue;
+            }
+            c.inst_b = to->second;
+            c.port_b = inst.at.substr(dot + 1);
+        }
+        if (placed_by_group(c.inst_b, inst.source)) continue;
         connects.push_back(c);
     }
 
@@ -466,41 +496,44 @@ void compile_one_assembly(Document& doc, std::uint32_t asm_idx,
         c.inst_a = id_map[id_a]; c.port_a = port_a;
         c.inst_b = id_map[id_b]; c.port_b = port_b;
         c.source = child.source;
+        if (placed_by_group(c.inst_a, c.source) ||
+            placed_by_group(c.inst_b, c.source)) continue;
         c.allow_interference = ca.allow_interference;
         connects.push_back(c);
 
-        // Record exempt part pairs in doc.meta so
-        // `cadml_check` can suppress reports between them. The pair
-        // is keyed by the connected instances' def names (== part
-        // names in the flat output for imported parts). De-dup by
-        // ordered pair to avoid the same connect aliasing twice.
+        // `cadmlcheck` leaves this pair of instances alone.
         if (ca.allow_interference) {
-            const auto& def_a = instances[id_map[id_a]].ref;
-            const auto& def_b = instances[id_map[id_b]].ref;
             auto& pairs = doc.meta.allow_interference_pairs;
-            const std::pair<std::string, std::string> p{def_a, def_b};
+            const std::pair<std::string, std::string> p{id_a, id_b};
             if (std::find(pairs.begin(), pairs.end(), p) == pairs.end() &&
                 std::find(pairs.begin(), pairs.end(),
-                           std::pair{def_b, def_a}) == pairs.end()) {
+                           std::pair{id_b, id_a}) == pairs.end()) {
                 pairs.push_back(p);
             }
         }
     }
 
     // 4. For each instance, validate its def exists and pre-compute its
-    // resolved ports.
+    // resolved ports, in this file's units.
+    auto unit_scale = [&](std::int64_t def_idx) {
+        return import_scale(s.modules,
+                            module_of(s.modules, doc.nodes[def_idx]), asm_file);
+    };
     std::vector<std::vector<ResolvedPort>> instance_ports(instances.size());
     for (std::uint32_t i = 0; i < instances.size(); ++i) {
         const auto& inst = instances[i];
-        const auto def_idx = find_def_idx(doc, inst.ref);
+        const auto def_idx = find_def_idx(s, inst.ref);
         if (def_idx < 0) {
             fail("instance `" + inst.id + "` references unknown def `" +
                   inst.ref + "`", inst.source);
             continue;
         }
         instance_ports[i] = collect_ports(
-            doc, static_cast<std::uint32_t>(def_idx),
-            entry_params, inst.param_overrides, errors_out);
+            doc, static_cast<std::uint32_t>(def_idx), asm_idx,
+            scopes, s.modules, inst.param_overrides, s.out);
+        for (auto& port : instance_ports[i]) {
+            port.position = port.position * unit_scale(def_idx);
+        }
     }
 
     // 4b. Resolve dotted port paths (sub-assembly traversal).
@@ -511,12 +544,13 @@ void compile_one_assembly(Document& doc, std::uint32_t asm_idx,
     auto resolve_side = [&](std::uint32_t inst_i, const std::string& port_name) {
         if (port_name.find('.') == std::string::npos) return;
         if (find_port(instance_ports[inst_i], port_name)) return; // already resolved
-        const auto def_idx = find_def_idx(doc, instances[inst_i].ref);
+        const auto def_idx = find_def_idx(s, instances[inst_i].ref);
         if (def_idx < 0) return; // already reported in step 4
         auto resolved = resolve_dotted_port(
-            doc, def_idx, split_dots(port_name),
-            entry_params, instances[inst_i].source, errors_out);
+            s, def_idx, split_dots(port_name), asm_idx,
+            instances[inst_i].source);
         if (resolved) {
+            resolved->position = resolved->position * unit_scale(def_idx);
             resolved->name = port_name;
             instance_ports[inst_i].push_back(*resolved);
         }
@@ -586,18 +620,6 @@ void compile_one_assembly(Document& doc, std::uint32_t asm_idx,
     // i.e., the two ports COINCIDE in world space (the port-mate
     // constraint itself: positions equal, normals anti-parallel,
     // up-vectors aligned).
-    //
-    // Why not "compute the would-be placement and compare to the
-    // BFS one"? The natural-feeling check
-    //   compute_port_alignment(a, b, T_b) == T_a   ?
-    // would only work if `compute_port_alignment` were symmetric in
-    // (a, b), but it isn't: when T_b carries a non-trivial rotation
-    // (i.e. b was itself placed via a port mate, so chained mates),
-    // the function's chosen rotation for `a` differs depending on
-    // direction even when the cycle IS consistent. Comparing world-
-    // space port frames directly sidesteps that asymmetry — it
-    // checks the constraint the user actually authored, regardless
-    // of which side BFS happened to use as the source.
     auto connect_consistent = [&](const Connect& c) -> std::optional<bool> {
         const auto* pa = find_port(instance_ports[c.inst_a], c.port_a);
         const auto* pb = find_port(instance_ports[c.inst_b], c.port_b);
@@ -715,23 +737,25 @@ void compile_one_assembly(Document& doc, std::uint32_t asm_idx,
     // Single-instance assemblies and assemblies that resolve to one
     // component are clean. Component count > 1 → warn, listing the
     // instance IDs in each component beyond the first.
-    if (next_component > 1) {
-        // Build per-component instance-id lists (skip the seed
-        // component, which is "the main assembly").
-        std::vector<std::vector<std::string>> by_component(next_component);
+    // An instance that a transform places is where its author put it.
+    std::vector<std::vector<std::string>> by_component;
+    for (std::uint32_t c = 0; c < next_component; ++c) {
+        std::vector<std::string> ids;
         for (std::uint32_t i = 0; i < instances.size(); ++i) {
-            if (component_id[i] == UINT32_MAX) continue;
-            by_component[component_id[i]].push_back(instances[i].id);
+            if (component_id[i] == c && instances[i].frames.empty()) {
+                ids.push_back(instances[i].id);
+            }
         }
-        std::string msg = "assembly `" + asm_name +
-            "` has " + std::to_string(next_component) +
+        if (!ids.empty()) by_component.push_back(std::move(ids));
+    }
+    if (by_component.size() > 1) {
+        std::string msg = "assembly `" + asm_name + "` has " +
+            std::to_string(by_component.size()) +
             " disconnected sub-trees (no <connect> or at/port mating"
             " links them; each component anchored at the origin and"
             " will visually overlap):";
-        for (std::uint32_t c = 0; c < next_component; ++c) {
-            msg += "\n  component ";
-            msg += std::to_string(c);
-            msg += ": ";
+        for (std::size_t c = 0; c < by_component.size(); ++c) {
+            msg += (c ? "; component " : " component ") + std::to_string(c) + ": ";
             for (std::size_t k = 0; k < by_component[c].size(); ++k) {
                 if (k) msg += ", ";
                 msg += "`" + by_component[c][k] + "`";
@@ -777,33 +801,78 @@ void compile_one_assembly(Document& doc, std::uint32_t asm_idx,
         warnings_out.push_back(std::move(w));
     }
 
-    // 6. Build the output <part>.
+    // 6. Build the output: a <part>, or a <def> for an imported assembly.
+    const auto as_def = doc.defs.find(asm_attrs.name);
+    const bool imported = as_def != doc.defs.end() && as_def->second == asm_idx;
     Node part_node;
-    part_node.type = NodeType::Part;
-    PartAttrs pa; pa.name = asm_name;
-    part_node.attrs = pa;
+    if (imported) {
+        part_node.type = NodeType::Def;
+        DefAttrs da; da.name = asm_attrs.name;
+        part_node.attrs = da;
+    } else {
+        part_node.type = NodeType::Part;
+        PartAttrs pa; pa.name = asm_name;
+        part_node.attrs = pa;
+    }
     part_node.parent = doc.nodes[asm_idx].parent;
     part_node.source = asm_source;
     const auto part_idx = static_cast<std::uint32_t>(doc.nodes.size());
     doc.nodes.push_back(part_node);
+    if (imported) as_def->second = part_idx;
 
     std::uint32_t prev_child = NO_NODE;
     std::uint32_t first_child = NO_NODE;
+    auto append = [&](std::uint32_t child) {
+        if (first_child == NO_NODE) first_child = child;
+        if (prev_child != NO_NODE) doc.nodes[prev_child].next_sibling = child;
+        prev_child = child;
+    };
+
+    // The assembly's params stay with it.
+    std::vector<Node> params;
+    for (const auto& child : doc.children(asm_idx)) {
+        if (!child.dead && child.type == NodeType::Param) params.push_back(child);
+    }
+    for (auto& param : params) {
+        param.parent = part_idx;
+        param.next_sibling = NO_NODE;
+        append(static_cast<std::uint32_t>(doc.nodes.size()));
+        doc.nodes.push_back(std::move(param));
+    }
 
     for (std::uint32_t i = 0; i < instances.size(); ++i) {
         const auto& inst = instances[i];
 
-        // Outer <group id="..." transform="...">.
+        // The <group>s that place it, as written.
+        std::uint32_t holder = part_idx;
+        std::uint32_t outermost = NO_NODE;
+        for (const auto frame : inst.frames) {
+            Node around;
+            around.type = NodeType::Group;
+            GroupAttrs ga;
+            ga.transform = std::get<GroupAttrs>(doc.nodes[frame].attrs).transform;
+            around.attrs = ga;
+            around.parent = holder;
+            around.source = doc.nodes[frame].source;
+            const auto idx = static_cast<std::uint32_t>(doc.nodes.size());
+            doc.nodes.push_back(around);
+            if (holder != part_idx) doc.nodes[holder].first_child = idx;
+            if (outermost == NO_NODE) outermost = idx;
+            holder = idx;
+        }
+
+        // <group id="..." transform="..."> with the solved place.
         Node group_node;
         group_node.type = NodeType::Group;
         GroupAttrs ga;
         ga.id = inst.id;
         ga.transform = mat4_to_transform_string(transforms[i]);
         group_node.attrs = ga;
-        group_node.parent = part_idx;
+        group_node.parent = holder;
         group_node.source = inst.source;
         const auto group_idx = static_cast<std::uint32_t>(doc.nodes.size());
         doc.nodes.push_back(group_node);
+        if (holder != part_idx) doc.nodes[holder].first_child = group_idx;
 
         // Bare instance reference inside the group.
         Node inst_node;
@@ -817,14 +886,11 @@ void compile_one_assembly(Document& doc, std::uint32_t asm_idx,
         const auto inst_idx = static_cast<std::uint32_t>(doc.nodes.size());
         doc.nodes.push_back(inst_node);
         doc.nodes[group_idx].first_child = inst_idx;
-
-        if (first_child == NO_NODE) first_child = group_idx;
-        if (prev_child != NO_NODE) {
-            doc.nodes[prev_child].next_sibling = group_idx;
-        }
-        prev_child = group_idx;
+        if (outermost == NO_NODE) s.placed.emplace(group_idx, transforms[i]);
+        append(outermost == NO_NODE ? group_idx : outermost);
     }
     doc.nodes[part_idx].first_child = first_child;
+    doc.meta.assembly_parts.push_back(asm_name);
 
     // 7. Splice the part in place of the assembly.
     const auto parent_idx = doc.nodes[asm_idx].parent;
@@ -859,24 +925,16 @@ void compile_one_assembly(Document& doc, std::uint32_t asm_idx,
     for (auto idx : collect_subtree(doc, asm_idx)) {
         doc.nodes[idx].dead = true;
     }
+    s.open.erase(asm_idx);
 }
 
 }  // namespace
 
-void compile_assemblies(Document& doc,
-                         const std::vector<ParamDecl>& entry_params,
-                         std::vector<CompileError>& errors_out,
-                         std::vector<CompileError>& warnings_out) {
-    // Multi-pass to handle nested <assembly> (rare in practice but
-    // possible). Process inside-out.
-    //
-    // **Scope**: only NodeType::Assembly nodes are checked.
-    // Imported `.cadml` files whose top-level was an `<assembly>` have
-    // been renamed to `NodeType::Def` by `merge_imported_doc` and
-    // slip through this loop — a disconnect problem in the imported
-    // file is only flagged when the user compiles that file as the
-    // entry. Deep-graph checking lands when there's a concrete user
-    // need.
+void compile_assemblies(Document& doc, const ParamsByFile& scopes,
+                         const Modules& modules, Diagnostics out) {
+    // Inside-out for nested <assembly> elements. An imported assembly is
+    // compiled into a <def>, before any assembly that reaches into it.
+    Solver s{ doc, scopes, modules, out, {}, {} };
     while (true) {
         std::uint32_t target = NO_NODE;
         for (std::uint32_t i = 0; i < doc.nodes.size(); ++i) {
@@ -892,8 +950,7 @@ void compile_assemblies(Document& doc,
             if (!has_nested) { target = i; break; }
         }
         if (target == NO_NODE) break;
-        compile_one_assembly(doc, target, entry_params,
-                              errors_out, warnings_out);
+        compile_one_assembly(s, target);
     }
 }
 

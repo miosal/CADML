@@ -6,7 +6,6 @@ Licensed under the Apache License, Version 2.0 (see LICENSE).
 This project bundles or depends on the following third-party works:
 
 * Manifold (CSG library) — Apache License 2.0
-* sol2 (Lua C++ binding library) — MIT License
 * Lua 5.4 — MIT License
 * pugixml (XML parser) — MIT License
 * Clipper2 (polygon clipping / offsetting) — Boost Software License 1.0

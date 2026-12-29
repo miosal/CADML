@@ -4,11 +4,14 @@
 #pragma once
 
 #include <cadml/engine/flat_evaluator.hpp>   // for FlatMesh
+#include <cadml/constants.hpp>
 #include <cadml/selector.hpp>                // Selector (spec §13)
 #include <cadml/types.hpp>                   // libcadml — Vec2, Vec3
 
 #include <array>
 #include <cstdint>
+#include <string>
+#include <string_view>
 #include <vector>
 
 namespace cadml::engine::detail {
@@ -21,8 +24,8 @@ struct Polygon2D {
     bool empty() const { return points.empty(); }
 };
 
-// True iff `p` is a simple convex polygon. Used by `<shell>`'s
-// Tier-1 predicate (offset-based shelling can't handle concavity)
+// True iff `p` is a simple convex polygon. Used by `<shell>`
+// (offset-based shelling can't handle concavity)
 // — NOT used as a guard for extrude/revolve any more, since their
 // cap triangulator now handles arbitrary simple polygons via
 // ear-clipping (see `triangulate_polygon` below). Returns true for
@@ -75,59 +78,64 @@ triangulate_polygon(const Polygon2D& poly);
 // `rx` / `ry` enable rounded corners (SVG-ish semantics). Pass 0 for
 // either to get sharp corners on that axis; ry<=0 mirrors rx so a
 // single-radius rounded rect just needs `rx`. `corner_segments` is
-// the number of arc steps per corner (default 8 = 32 vertices around
-// the rect; tweak up for visual smoothness, down for triangle budget).
+// the number of arc steps per corner.
 // Both rx and ry get clamped to half their respective edge so adjacent
 // corners can't overlap and produce a self-intersecting polygon.
 Polygon2D tessellate_rect(double x, double y,
                             double width, double height,
                             double rx = 0, double ry = 0,
-                            int corner_segments = 8);
+                            int corner_segments = kRectCornerSegments);
 
-// `segments` is the number of sides on the polygonal approximation
-// of the circle. The default `0` means "adaptive" — the engine picks
-// a count that keeps the chord-to-arc sagitta below a fixed tolerance
-// (~0.02 mm) and clamps to [8, 256] so tiny holes don't go below
-// triangle-mesh and giant flanges don't blow up the triangle count.
-// Pass an explicit positive integer to override (e.g. for a part
-// where the polygonal facets are part of the design).
+// `segments` is the number of sides. The default 0 gives the count of
+// documents older than 0.4: a sagitta below kCircleSagitta document units,
+// between kCircleSegmentsMin and kCircleSegmentsMax sides. From 0.4 the
+// caller passes curve_segments().
 Polygon2D tessellate_circle(double cx, double cy, double radius,
                               int segments = 0);
 
-// SVG-style `<path d="...">` tessellator. Supported commands:
-//
-//   M / m   moveto (absolute / relative). Starts a new subpath; for
-//           CADML use cases this just sets the first vertex.
-//   L / l   lineto. Multiple coordinate pairs after a single M or L
-//           are treated as implicit linetos (SVG semantics).
-//   H / h   horizontal lineto.
-//   V / v   vertical lineto.
-//   C / c   cubic Bezier (3 control points).
-//   S / s   smooth cubic — reflects previous cubic's last control
-//           point as the implicit first control point.
-//   Q / q   quadratic Bezier (1 control point).
-//   T / t   smooth quadratic — reflects previous quadratic's
-//           control point.
-//   A / a   elliptical arc (rx, ry, x-axis-rotation, large-arc-flag,
-//           sweep-flag, x, y) per SVG 1.1 endpoint parameterization.
-//   Z / z   close path. No-op for Polygon2D since the polygon is
-//           implicitly closed by the consumer (extrude, revolve).
-//           The pen is reset to the current subpath's start so
-//           relative commands after Z compose correctly.
-//
-// Curves are flattened into line segments via adaptive de Casteljau
-// subdivision; arcs are converted to ≤ 90° cubic Bezier segments and
-// run through the same flattener. Subdivision tolerance is
-// `cadml::kPathTolerance` (= `kCircleSagitta` = 0.005 doc units) so
-// `<path>` curves and `<circle>` tessellate to matching smoothness.
-// Any other command terminates parsing cleanly — caller sees whatever
-// was emitted up to that point.
-//
-// Out-of-bounds inputs (no commands, no points, malformed numbers)
-// produce an empty polygon. The caller is responsible for
-// downstream null-mesh handling (extrude on an empty profile already
-// emits a warning).
-Polygon2D tessellate_path(std::string_view d);
+// How finely curves are cut into straight pieces. The defaults are those of
+// documents older than 0.4.
+struct CurveAccuracy {
+    double tolerance = kPathTolerance;        // furthest a piece is from the curve
+    int    max_depth = kBezierMaxSubdivDepth; // halvings of one <path> curve
+    // Cut an arc of a <path> on the arc itself, with the facets of a
+    // <circle> of its radius. Otherwise on cubics close to it, which are
+    // up to 0.03% of the radius away.
+    bool   true_arcs = false;
+    // Points of all the outlines of one path.
+    std::size_t max_points = kMaxProfilePoints;
+};
+
+// Sides of a full circle of `radius` that keep it within `tolerance`: a
+// multiple of four between kCircleSegmentsMin and kCurveSegmentsMax.
+int curve_segments(double radius, double tolerance);
+
+// The outlines of a `<path d="...">`, one for each sub-path that encloses
+// an area, in the order they are drawn.
+struct PathOutlines {
+    std::vector<Polygon2D> outlines;
+    // What could not be read, naming the text and where it is. The
+    // outlines then hold what came before it.
+    std::string error;
+    // An outline was left without Z.
+    bool open = false;
+    // The path needs more points than the accuracy allows. No outlines.
+    bool too_many = false;
+};
+
+// SVG path data: M L H V C S Q T A Z and their relative forms, with the
+// number forms and implicit repeats of SVG 1.1. Each M starts a new
+// outline; so does a drawing command after Z, from the point Z returned to.
+PathOutlines tessellate_path(std::string_view d,
+                             const CurveAccuracy& accuracy = {});
+
+// True when an outline crosses itself or another one. Outlines that only
+// touch, or run along each other, do not.
+bool outlines_cross(const std::vector<Polygon2D>& outlines);
+
+// For each outline, how many of the others it lies inside. The outlines
+// must not cross.
+std::vector<int> nesting_depths(const std::vector<Polygon2D>& outlines);
 
 // ─── 3D primitives ────────────────────────────────────────────────────
 
@@ -231,17 +239,17 @@ struct ModifierResult {
     bool        ok = false;
     std::string error;
     // Non-fatal diagnostic surfaced to the caller's warning channel
-    // (e.g. a selector that matched zero edges — spec §13.5). Empty
+    // (e.g. a selector that matched zero edges — spec §14.2). Empty
     // when there is nothing to report.
     std::string warning;
 };
 
-// Native Tier 1 shell: hollow out a `<extrude>`-produced solid by
+// Hollow out a `<extrude>`-produced solid by
 // computing the 2D inward offset of its profile via Clipper2,
 // re-extruding both outer and inner profiles, and subtracting the
 // inner from the outer.
 //
-// `profile`     — the original 2D profile (must be convex per Tier 1).
+// `profile`     — the original 2D profile (must be convex).
 // `height`      — extrusion height of the source `<extrude>`.
 // `thickness`   — wall thickness; must be positive and small enough
 //                 that the inward offset is non-empty.
@@ -257,7 +265,7 @@ struct ModifierResult {
 //   - Result = outer - inner via Manifold.
 //
 // Errors out via `ok=false`/`error` on:
-//   - non-convex profile (Tier 1 requirement);
+//   - non-convex profile;
 //   - thickness ≤ 0;
 //   - thickness too large for the profile (Clipper2 returns empty);
 //   - Manifold boolean failures.
@@ -268,63 +276,23 @@ ModifierResult shell_extrude(const Polygon2D& profile,
                               bool open_end,
                               std::uint32_t source_node);
 
-// Native Tier 1 fillet: round every convex edge of `input` with a
-// quarter-cylinder of radius `radius`, tangent to both adjacent
-// faces. Like chamfer this is CSG-based — for each convex edge,
-// build a "fillet cutter" (parallelogram prism along the edge,
-// MINUS a cylinder of `radius` tangent to both faces). Union all
-// cutters, subtract from input.
+// Chamfer or fillet the convex edges of `input` that `sel` matches
+// (spec 12.2, 12.3, 13). Each piece of `input` must be convex. Along each
+// edge the solid loses what lies outside a flat cut `width` from the edge
+// in both faces, or outside a round of `radius` that touches both faces;
+// `segments` is the number of sides a full circle of that radius would
+// have. Where rounded edges meet, the corner is where their rounds cross.
 //
-// **Corner geometry caveat**: at a vertex where 3 fillet edges
-// meet, the three quarter-cylinders intersect to form a Steinmetz-
-// solid-style patch, not a true spherical octant. For most CAD
-// inputs the visual difference is negligible; the plan calls for
-// spherical octants strictly, which would need additional
-// per-corner sphere cutters. Tracked for follow-up.
-//
-// Errors out via `ok=false`/`error` on:
-//   - `radius` < 0  (negative not supported).
-//   - Tier 1 predicate failure.
-//   - Manifold boolean failures.
-//   - Empty result (`radius` too large for the geometry).
-// `sel` restricts which convex edges are rounded (spec §13). The default
-// `all` selector rounds every convex edge (the historical behaviour). A
-// selector that matches no edge leaves the mesh unmodified and reports
-// via ModifierResult::warning (spec §13.5). A face-scoped selector is
-// rejected by the bundler before reaching here.
+// `ok` is false, with `error`, for a negative size, a shape that is not
+// convex or has curved faces beside a selected edge, or a size that leaves
+// nothing. `warning` is set, with the mesh, when no edge matched or when
+// the size is too large for a face: two cuts on it meet, or one reaches
+// past it.
 ModifierResult fillet(const FlatMesh& input,
                        double radius,
                        const Selector& sel,
+                       int segments,
                        std::uint32_t source_node);
-
-// Native Tier 1 chamfer: planar bevels along every convex edge of
-// `input`, with miter patches at corners. `width` is the chamfer
-// distance measured in each adjacent face from the edge.
-//
-// Implementation: for each convex edge, build a triangular prism
-// representing the material to remove (cross-section is a right
-// triangle with legs of length `width` along each face's in-plane
-// perpendicular to the edge). Union all prisms via Manifold, then
-// subtract from `input`. Manifold's CSG handles the corner miter
-// patches automatically — at a 3-edge cube corner the three prisms
-// overlap, the union is a corner wedge, and the subtraction leaves
-// a triangular miter patch.
-//
-// The CSG approach here builds the same prism geometry regardless of
-// the adjacent faces' angle, so it composes correctly for any sharp-
-// corner input the Tier 1 predicate accepts (cube, hex prism,
-// right-triangle prism, ...). The Tier 1 predicate still rejects
-// curve-approximation segments (~30° threshold), so curvy inputs are
-// rejected up front.
-//
-// Errors out via `ok=false`/`error` on:
-//   - `width` < 0  (negative distance not supported).
-//   - Tier 1 predicate failure (curves, concave, non-manifold).
-//   - Manifold boolean failures.
-//   - Empty result (`width` too large for the geometry — the cutter
-//     union consumed the whole input).
-// `sel` restricts which convex edges are bevelled (spec §13); see the
-// note on fillet() above — same selector semantics.
 ModifierResult chamfer(const FlatMesh& input,
                         double width,
                         const Selector& sel,
@@ -336,6 +304,7 @@ struct MeshImportResult {
     FlatMesh    mesh;
     bool        ok = false;
     std::string error;
+    std::size_t repeated = 0;   // triangles left out: the same as another
 };
 
 // Weld a raw imported triangle soup (three independent vertices per

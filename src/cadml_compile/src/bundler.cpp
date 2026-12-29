@@ -12,7 +12,10 @@
 
 #include "assembly_compiler.hpp"
 #include "lua_string_eval.hpp"
+#include "namespaces.hpp"
+#include "param_scopes.hpp"
 #include "source_provider.hpp"
+#include "specialise.hpp"
 #include "unrollers.hpp"
 
 #include <algorithm>
@@ -24,12 +27,15 @@
 #include <functional>
 #include <initializer_list>
 #include <iomanip>
+#include <set>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <variant>
+#include <utility>
 #include <vector>
 
 namespace cadml::compile {
@@ -37,6 +43,21 @@ namespace cadml::compile {
 namespace fs = std::filesystem;
 
 namespace {
+
+// A diagnostic of the parser, as the compiler reports it.
+CompileError from_parser(const ParseError& e) {
+    CompileError ce;
+    switch (e.category) {
+        case ParseError::Vocabulary: ce.category = CompileError::Vocabulary; break;
+        case ParseError::Schema:     ce.category = CompileError::Schema;     break;
+        case ParseError::Validation: ce.category = CompileError::Validation; break;
+        case ParseError::Expression: ce.category = CompileError::Schema;     break;
+        case ParseError::Parse:      ce.category = CompileError::Parse;      break;
+    }
+    ce.message = e.message;
+    ce.source  = e.source;
+    return ce;
+}
 
 // ─── Source-file hashing (spec §10.4) ────────────────────────────────
 //
@@ -114,12 +135,32 @@ std::string resolve_import_key(std::string_view raw_path,
 // with the dot); the key's own case is ignored.
 bool has_extension(std::string_view key,
                    std::initializer_list<std::string_view> extensions) {
-    std::string ext = fs::path(key).extension().string();
+    // Not by way of a path: on Windows that throws for some UTF-8 names.
+    const auto name = key.substr(key.rfind('/') + 1);
+    const auto dot  = name.rfind('.');
+    if (dot == 0 || dot == std::string_view::npos) return false;
+    std::string ext(name.substr(dot));
     for (char& c : ext) {
         c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     }
     return std::find(extensions.begin(), extensions.end(), ext) !=
            extensions.end();
+}
+
+// The text with every line end as "\n", which is how XML reads it. The
+// output then stays the same when it is compiled again, and is the same
+// for a checkout with Windows line ends. To Lua the two mean the same.
+std::string with_unix_newlines(std::string_view text) {
+    std::string out;
+    out.reserve(text.size());
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        if (text[i] != '\r') {
+            out += text[i];
+        } else if (i + 1 == text.size() || text[i + 1] != '\n') {
+            out += '\n';
+        }
+    }
+    return out;
 }
 
 // Whether the bytes are an STL mesh: a binary file is exactly as long as
@@ -176,114 +217,6 @@ std::string supported_spec_versions_text() {
            cadml::to_string(cadml::kSpecLatest) + ".x";
 }
 
-// ─── Lua module wrapping ─────────────────────────────────────────────
-//
-// Imported `.lua` files are synthesised into `<script>` elements at the
-// top of the host's body. The script content wraps the user's source
-// so that the import alias (e.g. `airfoils`) becomes a global table
-// holding the module's exports. This means downstream `<script>` tags
-// and CADML `{...}` expressions can call `airfoils.naca(...)` without
-// any LuaRuntime-side coordination — the wrapper does the namespacing.
-//
-// Detection of module-pattern (`return <table>`) vs free-form is done
-// the same way as LuaRuntime::load_module: scan backward to the last
-// non-blank, non-comment line and check for a leading `return`.
-
-bool lua_ends_with_return(std::string_view src) {
-    std::size_t end = src.size();
-    while (end > 0 && std::isspace(static_cast<unsigned char>(src[end - 1]))) {
-        --end;
-    }
-    if (end == 0) return false;
-    while (end > 0) {
-        std::size_t line_end = end;
-        std::size_t line_start = end;
-        while (line_start > 0 && src[line_start - 1] != '\n') --line_start;
-        std::string_view line = src.substr(line_start, line_end - line_start);
-        std::size_t lo = 0, hi = line.size();
-        while (lo < hi && std::isspace(static_cast<unsigned char>(line[lo]))) ++lo;
-        while (hi > lo && std::isspace(static_cast<unsigned char>(line[hi - 1]))) --hi;
-        std::string_view trimmed = line.substr(lo, hi - lo);
-        if (trimmed.size() >= 2 && trimmed.compare(0, 2, "--") == 0) {
-            end = (line_start == 0) ? 0 : line_start - 1;
-            continue;
-        }
-        if (trimmed.empty()) {
-            end = (line_start == 0) ? 0 : line_start - 1;
-            continue;
-        }
-        return trimmed.size() >= 6 && trimmed.compare(0, 6, "return") == 0 &&
-               (trimmed.size() == 6 ||
-                std::isspace(static_cast<unsigned char>(trimmed[6])) ||
-                trimmed[6] == '{');
-    }
-    return false;
-}
-
-// Identifier-validate the alias before splicing into Lua. Defence in
-// depth: the parser already enforces this at the import-statement
-// boundary, but we must NOT trust any caller of this function to
-// have done so. A malicious alias containing `"` or `\` would
-// inject arbitrary Lua code into the wrapper and escape the
-// sandbox. Spec §2.8 identifier grammar is [a-z][a-z0-9-]*.
-bool is_safe_lua_alias(std::string_view s) {
-    if (s.empty()) return false;
-    if (!(s[0] >= 'a' && s[0] <= 'z')) return false;
-    for (char c : s.substr(1)) {
-        const bool ok = (c >= 'a' && c <= 'z') ||
-                        (c >= '0' && c <= '9') || c == '-';
-        if (!ok) return false;
-    }
-    return true;
-}
-
-std::string wrap_lua_module(std::string_view source, std::string_view alias) {
-    if (!is_safe_lua_alias(alias)) {
-        // Fail closed: emit a script that throws at load time rather
-        // than producing exploitable wrapper source. The bundler
-        // already validates aliases upstream; reaching this path
-        // would be a bug, but we make the failure visible.
-        return "error(\"cadml: refusing to wrap module with unsafe alias\")\n";
-    }
-    if (lua_ends_with_return(source)) {
-        // Module pattern: file body returns a table; bind that table to
-        // the alias as a global.
-        std::string out;
-        out.reserve(source.size() + 128);
-        out += "do local _m = (function()\n";
-        out += source;
-        out += "\nend)(); _G[\"";
-        out += alias;
-        out += "\"] = _m end\n";
-        return out;
-    }
-    // Free-form: capture top-level globals introduced by the script.
-    // We DO NOT remove them from _G at the end because modules
-    // routinely have inter-function calls (e.g. compressor.lua's
-    // `hub_tx` calls `hub_r`); removing the globals would break
-    // those calls when invoked later from outside the module.
-    // Trade-off: this leaks the module's symbols into the global
-    // namespace, so two modules defining the same function name
-    // would collide. Acceptable for typical single-import
-    // workflows; revisit with `setfenv`/`_ENV` sandboxing if
-    // multi-module collisions become a real issue.
-    std::string out;
-    out.reserve(source.size() + 256);
-    out += "do\n";
-    out += "  local __pre = {}\n";
-    out += "  for k, _ in pairs(_G) do __pre[k] = true end\n";
-    out += source;
-    out += "\n  local __m = {}\n";
-    out += "  for k, v in pairs(_G) do\n";
-    out += "    if not __pre[k] then __m[k] = v end\n";
-    out += "  end\n";
-    out += "  _G[\"";
-    out += alias;
-    out += "\"] = __m\n";
-    out += "end\n";
-    return out;
-}
-
 // ─── Recursive import resolver ───────────────────────────────────────
 
 struct ImportContext {
@@ -291,6 +224,9 @@ struct ImportContext {
     // cycle detection; entries are erased on unwind. Keyed by the
     // normalized root-relative import key.
     std::unordered_set<std::string> visited;
+    // The same stack by where each file really is, so that a folder
+    // which links to a folder above it is a cycle and not a new file.
+    std::unordered_set<std::string> visited_real;
     // `seen` tracks files ever-imported across the whole traversal —
     // used so diamond imports reuse a single SourceFileId instead of
     // reparsing the file twice. Never erased.
@@ -303,8 +239,15 @@ struct ImportContext {
     // disable the cross-version import checks).
     const SpecVersion entry_spec;
     std::vector<SourceFile>   source_files;    // by id
+    detail::ParamsByFile      scopes;          // imported files' params
+    detail::Modules           modules;         // names each file declares
+    std::vector<Document>     loaded;          // imported files, in the
+                                               // order they are first reached
+    std::vector<std::pair<SourceFileId, std::string>> loaded_as;  // and alias
     std::vector<CompileError> errors;
     std::vector<CompileError> warnings;
+    std::size_t               imported_bytes = 0;
+    bool                      too_many = false;   // reported once
 
     explicit ImportContext(SpecVersion entry) : entry_spec(entry) {}
 
@@ -334,19 +277,35 @@ struct ImportContext {
     }
 };
 
-// resolve_imports_into is a template (on the SourceProvider) and recurses
-// into itself, so it needs no separate forward declaration — but it calls
-// merge_imported_doc, which is therefore defined first, just below.
+// Record what `doc` (the file `file`) declares under its own names.
+// `offset` is where its nodes start in the merged document.
+void describe_file(const Document& doc, SourceFileId file, std::uint32_t offset,
+                    detail::Modules& modules) {
+    auto& m = modules[file];
+    for (const auto& [name, idx] : doc.defs) m.defs[name] = idx + offset;
+    for (const auto& [name, idx] : doc.exports) {
+        // An unnamed part next to named ones needs some name to be reached by.
+        m.exports.emplace_back(name == "<anonymous>" ? "part" : name, idx + offset);
+    }
+    // Source order, not hash order.
+    std::sort(m.exports.begin(), m.exports.end(),
+              [](const auto& a, const auto& b) { return a.second < b.second; });
+    // Imported .lua modules are already listed, for every importer. An entry
+    // with no imports owns them all: a re-read .fcadml keeps old file ids.
+    const bool owns_all = file == 0 && m.imports.empty();
+    for (const auto& n : doc.nodes) {
+        if (n.type == NodeType::Script && (owns_all || n.source.file == file)) {
+            m.scripts.push_back(n);
+        }
+    }
+}
 
-// Merge the imported document into the host. Imported parts/defs become
-// host defs with namespace-prefixed names; nodes are appended; tree
-// indices shifted by `offset`. Per spec §6.1, the imported file's
-// exported <part>/<assembly> becomes available as the alias element.
-void merge_imported_doc(Document& host, Document imported,
-                         std::string_view alias) {
-    const std::string prefix(alias);
-
+// Append an imported file's nodes to the host. Its exported parts become
+// defs; names stay the file's own until resolve_names().
+void merge_imported_doc(Document& host, Document imported, SourceFileId file,
+                         const std::string& alias, detail::Modules& modules) {
     const auto offset = static_cast<std::uint32_t>(host.nodes.size());
+    describe_file(imported, file, offset, modules);
 
     // Re-link parent / first_child / next_sibling indices.
     for (auto& n : imported.nodes) {
@@ -355,53 +314,19 @@ void merge_imported_doc(Document& host, Document imported,
         if (n.next_sibling != NO_NODE) n.next_sibling += offset;
     }
 
-    // Merge def index with prefix. The map's iteration order is
-    // hash-defined; copy into a sorted vector so the synthesised
-    // host.defs entries land in source order regardless of platform.
-    {
-        std::vector<std::pair<std::string, std::uint32_t>> sorted(
-            imported.defs.begin(), imported.defs.end());
-        std::sort(sorted.begin(), sorted.end(),
-                  [](auto& a, auto& b) { return a.second < b.second; });
-        for (const auto& [name, idx] : sorted) {
-            host.defs[prefix + "." + name] = idx + offset;
-        }
-    }
-
-    // Find the imported export and turn it into a def named `alias`.
-    // Spec §2.2 allows >1 top-level export per file; for an aliased
-    // import only the first export (in source-file order) is bound to
-    // `alias`. Additional exports remain reachable via `alias.<name>`
-    // through the merged def table above. Iterating by ascending node
-    // index gives a stable "first" across platforms.
-    std::vector<std::pair<std::string, std::uint32_t>> sorted_exports(
-        imported.exports.begin(), imported.exports.end());
-    std::sort(sorted_exports.begin(), sorted_exports.end(),
-              [](auto& a, auto& b) { return a.second < b.second; });
-    for (const auto& [name, idx] : sorted_exports) {
-        const auto host_idx = idx + offset;
-        // Convert the export node to a def named after the alias.
-        // Imported <part> → <def name="alias">. Imported <assembly>:
-        // also represented as <def> for now (assembly compilation
-        // rewrites it later).
-        if (imported.nodes[idx].type == NodeType::Part) {
-            const auto& pa = std::get<PartAttrs>(imported.nodes[idx].attrs);
-            DefAttrs da;
-            da.name  = prefix;
-            da.color   = pa.color;     // preserve imported part colour
-            da.texture = pa.texture;   // …and its texture (spec 0.3)
-            imported.nodes[idx].type = NodeType::Def;
-            imported.nodes[idx].attrs = da;
-        } else if (imported.nodes[idx].type == NodeType::Assembly) {
-            DefAttrs da;
-            da.name = prefix;
-            imported.nodes[idx].type = NodeType::Def;
-            imported.nodes[idx].attrs = da;
-        }
-        host.defs[prefix] = host_idx;
-        // Don't add to host.exports — only the entry file's export
-        // counts as a host export.
-        (void)name;
+    const auto& exports = modules.at(file).exports;
+    for (const auto& [name, host_idx] : exports) {
+        auto& n = imported.nodes[host_idx - offset];
+        // An <assembly> stays one until compile_assemblies has placed its
+        // instances; it is reached by name like a def meanwhile.
+        if (n.type != NodeType::Part) continue;
+        const auto& pa = std::get<PartAttrs>(n.attrs);
+        DefAttrs da;
+        da.name    = exports.size() == 1 ? alias : alias + "." + name;
+        da.color   = pa.color;     // preserve imported part colour
+        da.texture = pa.texture;   // …and its texture (spec 0.3)
+        n.type  = NodeType::Def;
+        n.attrs = da;
     }
 
     // Append nodes.
@@ -409,30 +334,26 @@ void merge_imported_doc(Document& host, Document imported,
         host.nodes.push_back(std::move(n));
     }
 
-    // Imported file's frontmatter params apply to the imported part
-    // (which is now a def). Hoist them as <param> children of that def,
+    // Imported file's frontmatter params apply to its exported parts
+    // (which are now defs). Hoist them as <param> children of each,
     // preserving declaration order so that derived defaults like
     // `param wh-z = {bk-bot-z + axle-inset}` see their dependencies
     // already bound when the def-eval loop walks param children left
-    // to right. Mirrors hoist_entry_params for consistency between the
+    // to right. Mirrors hoist_params for consistency between the
     // entry-file and imported-file hoists.
     // We don't merge into host.params — those are entry-file params.
-    if (auto it = host.defs.find(prefix); it != host.defs.end()) {
-        const auto def_idx = it->second;
+    for (const auto& ex : exports) {
+        const auto def_idx = ex.second;
 
         std::vector<std::uint32_t> new_param_nodes;
         new_param_nodes.reserve(imported.params.size());
-        for (const auto& p : imported.params) {
-            ParamAttrs pa;
-            pa.name = p.name;
-            pa.value_expr = p.value_expr;
-            pa.min = p.min;
-            pa.max = p.max;
-
+        for (const auto& p :
+             detail::file_params_in(host, def_idx, imported.params)) {
             Node param_node;
             param_node.type = NodeType::Param;
             param_node.parent = def_idx;
-            param_node.attrs = pa;
+            param_node.attrs = ParamAttrs{ p.name, p.value_expr, p.min, p.max,
+                                           true, p.from_script };
             param_node.source = p.source;
 
             const auto pn_idx = static_cast<std::uint32_t>(host.nodes.size());
@@ -466,17 +387,20 @@ constexpr int kMaxImportDepth = 64;
 template <SourceProvider P>
 void resolve_imports_into(Document& host, ImportContext& ctx,
                            const P& provider,
+                           SourceFileId host_file,
                            const std::string& importing_dir_key,
                            int depth = 0) {
-    // Snapshot host.imports — we'll process them but not re-resolve
-    // imports in newly merged docs (those already had their imports
-    // resolved against THEIR base dirs).
     auto imports = host.imports;
     host.imports.clear();   // entry file's import directives are
                              // compiled away (they appear nowhere in
                              // .fcadml frontmatter).
 
     for (const auto& imp : imports) {
+        // The name is taken even if the file turns out not to load.
+        const auto edge = ctx.modules[host_file].imports.size();
+        ctx.modules[host_file].imports.push_back(
+            { imp.alias, NO_FILE, imp.is_lua, imp.source });
+
         // SECURITY: refuse absolute import paths outright. They never
         // appear in legitimate authoring and they're the easiest way
         // for a malicious file to point the compiler at arbitrary
@@ -496,7 +420,7 @@ void resolve_imports_into(Document& host, ImportContext& ctx,
         // (this blocks `../../../etc/passwd`; absolute paths are caught
         // above). The FilesystemProvider re-checks at the filesystem
         // level so symlink redirection can't sneak past either.
-        if (key_escapes_root(key)) {
+        if (key_escapes_root(key) || provider.outside(key)) {
             ctx.push_error(CompileError::Import,
                 "import: `" + imp.path + "` resolves outside the project"
                 " root; imports must stay inside the project tree",
@@ -520,17 +444,11 @@ void resolve_imports_into(Document& host, ImportContext& ctx,
             continue;
         }
 
-        // Diamond-import short-circuit: if we've already processed this
-        // key successfully (not currently in the stack, but seen before
-        // in a different sibling chain), skip reparse + re-merge and just
-        // reuse the existing SourceFileId. This satisfies the spec's
-        // "reuse the existing SourceFileId" requirement and also saves
-        // work on transitively-shared Lua modules.
-        if (ctx.already_seen(key)) {
-            // Diamond imports of pure-data files (helpers, common
-            // defs) are silently merged into the host's namespace
-            // once. We don't re-emit the script or re-inline defs;
-            // the original import did that.
+        // Reached before through another file: that file's nodes are in
+        // the document already, so only record this file's name for it.
+        // Lua modules are bound again, since the alias is per importer.
+        if (!imp.is_lua && ctx.already_seen(key)) {
+            ctx.modules[host_file].imports[edge].file = ctx.seen.at(key);
             continue;
         }
 
@@ -548,16 +466,44 @@ void resolve_imports_into(Document& host, ImportContext& ctx,
             continue;
         }
         const std::string& content = *read_result.contents;
+        const std::string& real =
+            read_result.real.empty() ? key : read_result.real;
+        if (ctx.visited_real.count(real)) {
+            ctx.push_error(CompileError::Import,
+                "circular import: `" + imp.path + "` is `" + real +
+                "`, which is already in the import chain", imp.source);
+            continue;
+        }
+        struct OnStack {
+            std::unordered_set<std::string>& stack;
+            const std::string& name;
+            ~OnStack() { stack.erase(name); }
+        } on_stack{ ctx.visited_real, real };
+        ctx.visited_real.insert(real);
+        const bool first_time = !ctx.already_seen(key);
+        if (first_time &&
+            (ctx.source_files.size() > cadml::kMaxImportedFiles ||
+             content.size() > cadml::kMaxImportedBytes - ctx.imported_bytes)) {
+            if (!std::exchange(ctx.too_many, true)) {
+                ctx.push_error(CompileError::Import,
+                    "import: `" + imp.path + "` takes the project over " +
+                    std::to_string(cadml::kMaxImportedFiles) + " imported"
+                    " files or " + std::to_string(cadml::kMaxImportedBytes) +
+                    " bytes", imp.source);
+            }
+            continue;
+        }
+        if (first_time) ctx.imported_bytes += content.size();
         const auto file_id = ctx.register_file(key, content);
 
         if (imp.is_lua) {
-            // Synthesise a <script> element in the host's body holding
-            // the Lua source wrapped to bind the alias as a global.
-            // Engine sees a regular <script>; alias becomes available
-            // to subsequent expressions via `alias.fn(...)`.
+            // The file becomes a <script> that the runtime loads as a
+            // module of its own and binds to the alias, so `alias.fn(...)`
+            // works and nothing else of the file is visible.
             ScriptAttrs sa;
             sa.lang = "lua";
-            sa.source = wrap_lua_module(content, imp.alias);
+            sa.source = with_unix_newlines(content);
+            sa.module = imp.alias;
 
             Node script_node;
             script_node.type = NodeType::Script;
@@ -565,6 +511,9 @@ void resolve_imports_into(Document& host, ImportContext& ctx,
             script_node.parent = NO_NODE;
             script_node.source = imp.source;
             script_node.source.file = file_id;
+            ctx.modules[host_file].scripts.push_back(script_node);
+            // The flat output keeps one copy, for provenance.
+            if (!first_time) continue;
             const auto script_idx = static_cast<std::uint32_t>(host.nodes.size());
             host.nodes.push_back(std::move(script_node));
 
@@ -583,24 +532,8 @@ void resolve_imports_into(Document& host, ImportContext& ctx,
         ctx.visited.insert(key);
 
         auto sub = parse(content, file_id);
-        for (auto& e : sub.errors) {
-            CompileError ce;
-            // ParseError carries 5 categories; map each into the
-            // CompileError equivalent rather than collapsing
-            // Expression / Validation down to Parse (which would
-            // hide the parser's deliberate distinction from the
-            // user's diagnostic tools).
-            switch (e.category) {
-                case ParseError::Vocabulary: ce.category = CompileError::Vocabulary; break;
-                case ParseError::Schema:     ce.category = CompileError::Schema;     break;
-                case ParseError::Validation: ce.category = CompileError::Validation; break;
-                case ParseError::Expression: ce.category = CompileError::Schema;     break;
-                case ParseError::Parse:      ce.category = CompileError::Parse;      break;
-            }
-            ce.message = e.message;
-            ce.source = e.source;
-            ctx.errors.push_back(std::move(ce));
-        }
+        for (auto& e : sub.errors) ctx.errors.push_back(from_parser(e));
+        for (auto& w : sub.warnings) ctx.warnings.push_back(from_parser(w));
         if (!sub.ok()) {
             ctx.visited.erase(key);
             continue;
@@ -650,16 +583,46 @@ void resolve_imports_into(Document& host, ImportContext& ctx,
             continue;
         }
 
-        // Recurse into imports of the imported file, relative to ITS
-        // directory key.
-        resolve_imports_into(sub.document, ctx, provider, dir_key_of(key),
-                              depth + 1);
+        ctx.modules[host_file].imports[edge].file = file_id;
+        ctx.source_files[file_id].version = sub_version;
+        ctx.modules[file_id].version = sub_spec;
+        ctx.modules[file_id].mm_per_unit =
+            units_to_mm_scale(sub.document.meta.units).value_or(1);
+        ctx.scopes[file_id] = sub.document.params;
 
-        // Merge into host under the alias.
-        merge_imported_doc(host, std::move(sub.document), imp.alias);
+        // Recurse into imports of the imported file, relative to ITS
+        // directory key. The slot is taken first so files merge in the
+        // order they are reached.
+        const auto slot = ctx.loaded.size();
+        ctx.loaded.emplace_back();
+        ctx.loaded_as.emplace_back(file_id, imp.alias);
+        resolve_imports_into(sub.document, ctx, provider, file_id,
+                              dir_key_of(key), depth + 1);
+        ctx.loaded[slot] = std::move(sub.document);
 
         ctx.visited.erase(key);
     }
+}
+
+// Def names are document-wide once resolve_names() has run.
+std::int64_t find_def(const Document& doc, const std::string& ref_name) {
+    const auto it = doc.defs.find(ref_name);
+    if (it == doc.defs.end()) return -1;
+    return static_cast<std::int64_t>(it->second);
+}
+
+// Resolve every import of the entry and append the files to it.
+template <SourceProvider P>
+void merge_imports(Document& entry, ImportContext& ctx, const P& provider,
+                    const std::string& entry_dir_key) {
+    resolve_imports_into(entry, ctx, provider, 0, entry_dir_key);
+    describe_file(entry, 0, 0, ctx.modules);
+    for (std::size_t i = 0; i < ctx.loaded.size(); ++i) {
+        const auto& [file, alias] = ctx.loaded_as[i];
+        merge_imported_doc(entry, std::move(ctx.loaded[i]), file, alias,
+                           ctx.modules);
+    }
+    ctx.loaded.clear();
 }
 
 // ─── Param hoisting ──────────────────────────────────────────────────
@@ -677,20 +640,33 @@ void resolve_imports_into(Document& host, ImportContext& ctx,
 //     def's body would otherwise fall through. Hoisting puts the
 //     param into the def as a default — instance overrides still
 //     win when present.
-//   - Existing <param> children of a scope SHADOW the hoisted ones
-//     (the engine binds children in document order; hoisted go at
-//     the front but the scope-eval routine prefers later same-name
-//     bindings). This means a part/def can override a frontmatter
-//     param locally without conflict.
-void hoist_entry_params(Document& doc) {
-    if (doc.params.empty()) return;
+//   - A <param> the body declares itself hides the file's param of that
+//     name; see file_params_in() for what is then written.
+//
+// Imported files follow the same rule with THEIR OWN params: a helper def
+// in bolt.cadml reads bolt.cadml's params, never the importing file's.
+void hoist_params(Document& doc, const detail::ParamsByFile& scopes) {
+    // `<post height="8"/>` binds height on the imported part only. Its
+    // helper defs hold their own copy of the file's params, so hand the
+    // part's values on wherever it draws one, unless the call sets them.
+    for (auto& n : doc.nodes) {
+        if (n.dead || n.type != NodeType::Instance || n.source.file == 0) continue;
+        auto& ia = std::get<InstanceAttrs>(n.attrs);
+        const auto def_idx = find_def(doc, ia.ref_name);
+        if (def_idx < 0) continue;
+        const auto target = static_cast<std::uint32_t>(def_idx);
+        if (doc.nodes[target].source.file != n.source.file) continue;
+        for (const auto& name : detail::inherited_params(
+                 doc, target, detail::params_for(scopes, n.source.file))) {
+            ia.param_overrides.emplace(name, "{" + name + "}");
+        }
+    }
 
     auto hoist_into = [&](std::uint32_t target_idx) {
-        // Skip names that the target already declares so the local
-        // binding wins. Scope eval goes child-by-child in declaration
-        // order; with hoisted params spliced at the FRONT, a
-        // same-name local later in the list takes precedence — but
-        // we keep this dedup anyway so the .fcadml stays terse.
+        const auto params = detail::file_params_in(
+            doc, target_idx,
+            detail::params_for(scopes, doc.nodes[target_idx].source.file));
+        // A copy made for an instance has them already.
         std::unordered_set<std::string> existing;
         for (auto& child : doc.children(target_idx)) {
             if (child.dead) continue;
@@ -699,19 +675,14 @@ void hoist_entry_params(Document& doc) {
         }
 
         std::vector<std::uint32_t> new_param_nodes;
-        new_param_nodes.reserve(doc.params.size());
-        for (const auto& p : doc.params) {
+        new_param_nodes.reserve(params.size());
+        for (const auto& p : params) {
             if (existing.count(p.name)) continue;
-            ParamAttrs pa;
-            pa.name = p.name;
-            pa.value_expr = p.value_expr;
-            pa.min = p.min;
-            pa.max = p.max;
-
             Node n;
             n.type = NodeType::Param;
             n.parent = target_idx;
-            n.attrs = pa;
+            n.attrs = ParamAttrs{ p.name, p.value_expr, p.min, p.max, true,
+                                  p.from_script };
             n.source = p.source;
 
             const auto idx = static_cast<std::uint32_t>(doc.nodes.size());
@@ -760,45 +731,13 @@ void hoist_entry_params(Document& doc) {
     doc.params.clear();   // params now live in the body
 }
 
-// ─── Param min/max validation (spec §10.2.2 / pipeline step 10) ──────
+// ─── Param min/max validation (spec §3.5) ──────
 //
 // For every Instance, look up its def and check that any override whose
 // matching def-param declares a min/max evaluates to a number inside
-// the declared range. Override values are evaluated in a scope made of
-// `entry_params` plus the def's own `<param>` children (the latter shadow
-// the former, matching how the engine binds params at instantiation).
-//
-// Inside an imported sub-assembly, an Instance's `ref_name` is local to
-// that sub-assembly's namespace; the host's def index keys it as
-// "<containing-def>.<ref_name>". Resolve by walking up to the closest
-// Def/Part ancestor and trying the qualified name first. These two
-// helpers implement that rule for every pass that needs it
-// (param-override validation, the def-cycle check, and the entry-spec
-// vocabulary check below).
-std::string closest_def_or_part_name(const Document& doc,
-                                      std::uint32_t node_idx) {
-    auto cur = doc.nodes[node_idx].parent;
-    while (cur != NO_NODE) {
-        const auto& a = doc.nodes[cur];
-        if (a.type == NodeType::Def)  return std::get<DefAttrs>(a.attrs).name;
-        if (a.type == NodeType::Part) return std::get<PartAttrs>(a.attrs).name;
-        cur = a.parent;
-    }
-    return {};
-}
-
-std::int64_t resolve_instance_ref(const Document& doc,
-                                   std::uint32_t node_idx,
-                                   const std::string& ref_name) {
-    const auto prefix = closest_def_or_part_name(doc, node_idx);
-    if (!prefix.empty()) {
-        const auto it = doc.defs.find(prefix + "." + ref_name);
-        if (it != doc.defs.end()) return static_cast<std::int64_t>(it->second);
-    }
-    const auto it = doc.defs.find(ref_name);
-    if (it != doc.defs.end()) return static_cast<std::int64_t>(it->second);
-    return -1;
-}
+// the declared range. Override values are evaluated in the scope of the
+// body holding the instance under the values that body is itself drawn
+// with (for_each_use), matching how the engine binds them.
 
 // ─── texture="…" helpers (spec 0.3) ──────────────────────────────────
 
@@ -852,10 +791,10 @@ const TextureAttrs* texture_attrs_of(const Node& n) {
 // Dotted references (`lib.gear`) can never collide with built-ins (no
 // built-in name contains a dot), so they pass through untouched.
 void check_entry_spec_vocabulary(const Document& doc,
+                                  const detail::Modules& modules,
                                   std::vector<CompileError>& errors) {
     const auto entry_spec = spec_version_from_string(doc.meta.version);
-    for (std::uint32_t ni = 0; ni < doc.nodes.size(); ++ni) {
-        const auto& n = doc.nodes[ni];
+    for (const auto& n : doc.nodes) {
         if (n.dead) continue;
         // `texture*` attributes are spec 0.3 vocabulary (§5.1). Under an
         // older declared version they were unknown attributes the parser
@@ -897,7 +836,8 @@ void check_entry_spec_vocabulary(const Document& doc,
                     n.source });
             } else if (const auto since = builtin_since(ia.ref_name);
                        since && entry_spec < *since &&
-                       resolve_instance_ref(doc, ni, ia.ref_name) < 0) {
+                       detail::look_up(modules, detail::module_of(modules, n),
+                                       ia.ref_name).node == NO_NODE) {
                 errors.push_back({ CompileError::Vocabulary,
                     "`<" + ia.ref_name + "/>` does not resolve to any def"
                     " — it is a built-in element since spec version " +
@@ -911,13 +851,8 @@ void check_entry_spec_vocabulary(const Document& doc,
 }
 
 void validate_param_overrides(const Document& doc,
-                                const std::vector<ParamDecl>& entry_params,
+                                const detail::ParamsByFile& scopes,
                                 std::vector<CompileError>& errors) {
-    auto resolve_def = [&](std::uint32_t node_idx,
-                            const std::string& ref_name) -> std::int64_t {
-        return resolve_instance_ref(doc, node_idx, ref_name);
-    };
-
     for (std::uint32_t ni = 0; ni < doc.nodes.size(); ++ni) {
         const auto& n = doc.nodes[ni];
         if (n.dead) continue;
@@ -925,7 +860,7 @@ void validate_param_overrides(const Document& doc,
         const auto& inst = std::get<InstanceAttrs>(n.attrs);
         if (inst.param_overrides.empty()) continue;
 
-        const auto def_resolved = resolve_def(ni, inst.ref_name);
+        const auto def_resolved = find_def(doc, inst.ref_name);
         if (def_resolved < 0) continue;  // unresolved ref reported elsewhere
         const auto def_idx = static_cast<std::uint32_t>(def_resolved);
 
@@ -950,15 +885,16 @@ void validate_param_overrides(const Document& doc,
                 def_param_order.push_back(pa.name);
         }
 
-        // Build the eval scope: entry params, then def's own params (so
-        // expressions like `length="bolt_size * 2"` can reference both).
+        // Check that the def's defaults evaluate: its file's params, then
+        // its own.
         // Surface the underlying expression error if a default fails
         // (div-by-zero, undefined identifier) — the previous silent
         // discard meant a later instance override referencing the
         // unbound param produced a confusing "undefined identifier"
         // error at the override site instead of the actual root cause.
         ExpressionEvaluator e;
-        for (const auto& p : entry_params) {
+        const auto def_file = doc.nodes[def_idx].source.file;
+        for (const auto& p : detail::params_for(scopes, def_file)) {
             std::vector<ExpressionError> errs;
             if (auto v = e.evaluate_number(p.value_expr, p.source, errs)) {
                 e.set_param(p.name, *v);
@@ -989,62 +925,92 @@ void validate_param_overrides(const Document& doc,
         }
 
         for (const auto& [override_name, override_expr] : inst.param_overrides) {
-            const auto dp_it = def_params.find(override_name);
-            if (dp_it == def_params.end()) {
-                // Per spec §6.7: overrides naming a param the def
-                // doesn't declare are compile-time errors. Silent
-                // swallow used to mask typos like `<my-hole d="3"/>`
-                // when the def actually declared `diameter`.
-                CompileError ce;
-                ce.category = CompileError::Validation;
-                ce.message  = "instance `" + inst.ref_name + "` overrides"
-                              " param `" + override_name + "` but the"
-                              " referenced def declares no such param";
-                ce.source   = n.source;
-                errors.push_back(std::move(ce));
-                continue;
-            }
-            const auto& dp = dp_it->second;
-            if (!dp.min && !dp.max) continue;          // nothing to validate
-
-            std::vector<ExpressionError> errs;
-            auto v = e.evaluate_number(override_expr, n.source, errs);
-            if (!v) {
-                CompileError ce;
-                ce.category = CompileError::Validation;
-                std::string detail;
-                if (!errs.empty()) detail = ": " + errs.front().message;
-                ce.message  = "instance `" + inst.ref_name + "`: cannot evaluate"
-                              " override `" + override_name + "=" + override_expr +
-                              "`" + detail;
-                ce.source   = n.source;
-                errors.push_back(std::move(ce));
-                continue;
-            }
-            if (dp.min && *v < *dp.min) {
-                std::ostringstream oss;
-                oss << "instance `" << inst.ref_name << "`: override `"
-                    << override_name << "=" << *v << "` is below declared min "
-                    << *dp.min;
-                CompileError ce;
-                ce.category = CompileError::Validation;
-                ce.message  = oss.str();
-                ce.source   = n.source;
-                errors.push_back(std::move(ce));
-            }
-            if (dp.max && *v > *dp.max) {
-                std::ostringstream oss;
-                oss << "instance `" << inst.ref_name << "`: override `"
-                    << override_name << "=" << *v << "` is above declared max "
-                    << *dp.max;
-                CompileError ce;
-                ce.category = CompileError::Validation;
-                ce.message  = oss.str();
-                ce.source   = n.source;
-                errors.push_back(std::move(ce));
-            }
+            (void)override_expr;
+            if (def_params.count(override_name)) continue;
+            // Per spec §6.7: overrides naming a param the def
+            // doesn't declare are compile-time errors. Silent
+            // swallow used to mask typos like `<my-hole d="3"/>`
+            // when the def actually declared `diameter`.
+            errors.push_back({ CompileError::Validation,
+                "instance `" + inst.tag() + "` overrides param `" +
+                override_name + "` but the referenced def declares no such"
+                " param", n.source });
         }
     }
+
+    // min and max, against the value each instance is really given.
+    detail::for_each_use(doc, scopes,
+        [&](std::uint32_t ni, ExpressionEvaluator& caller) {
+        const auto& n = doc.nodes[ni];
+        const auto& inst = std::get<InstanceAttrs>(n.attrs);
+        const auto def = find_def(doc, inst.ref_name);
+        if (def < 0) return;
+        for (const auto& child : doc.children(static_cast<std::uint32_t>(def))) {
+            if (child.dead || child.type != NodeType::Param) continue;
+            const auto& pa = std::get<ParamAttrs>(child.attrs);
+            const auto given = inst.param_overrides.find(pa.name);
+            if (given == inst.param_overrides.end() || (!pa.min && !pa.max)) continue;
+            const std::string what =
+                "instance `" + inst.tag() + "`: override `" + pa.name + "=";
+
+            std::vector<ExpressionError> errs;
+            const auto v = caller.evaluate_number(given->second, n.source, errs);
+            if (!v) {
+                errors.push_back({ CompileError::Validation,
+                    "instance `" + inst.tag() + "`: cannot evaluate override `" +
+                    pa.name + "=" + given->second + "`" +
+                    (errs.empty() ? "" : ": " + errs.front().message), n.source });
+                continue;
+            }
+            std::ostringstream value;
+            value << *v;
+            if (pa.min && *v < *pa.min) {
+                std::ostringstream limit;
+                limit << *pa.min;
+                errors.push_back({ CompileError::Validation,
+                    what + value.str() + "` is below declared min " + limit.str(),
+                    n.source });
+            }
+            if (pa.max && *v > *pa.max) {
+                std::ostringstream limit;
+                limit << *pa.max;
+                errors.push_back({ CompileError::Validation,
+                    what + value.str() + "` is above declared max " + limit.str(),
+                    n.source });
+            }
+        }
+    });
+}
+
+// min and max, against what each param comes to where it is drawn. Runs
+// after params are hoisted, when a body holds every param it can read.
+void check_param_ranges(const Document& doc, const detail::ParamsByFile& scopes,
+                        const detail::Modules& modules, detail::Diagnostics out) {
+    std::set<std::tuple<SourceFileId, std::uint32_t, std::string>> told;
+    detail::for_each_use(doc, scopes, {},
+        [&](std::uint32_t body, ExpressionEvaluator& scope) {
+        for (const auto& child : doc.children(body)) {
+            if (child.dead || child.type != NodeType::Param) continue;
+            const auto& pa = std::get<ParamAttrs>(child.attrs);
+            if (!pa.min && !pa.max) continue;
+            std::vector<ExpressionError> errs;
+            const auto v = scope.evaluate_number("{" + pa.name + "}",
+                                                 child.source, errs);
+            // The parser has checked a file's param written as a number.
+            if (!v || (pa.from_file && !pa.from_script &&
+                       v == parse_double_strict(pa.value_expr))) continue;
+            const bool below = pa.min && *v < *pa.min;
+            if (!below && !(pa.max && *v > *pa.max)) continue;
+            if (!told.emplace(child.source.file, child.source.line,
+                              pa.name).second) continue;
+            const auto text = [](double x) { return format_double_canonical(x, 6); };
+            detail::report_by_version(out, modules,
+                detail::module_of(modules, child), CompileError::Validation,
+                "param `" + pa.name + "` comes to " + text(*v) + ", which is " +
+                (below ? "below min=" + text(*pa.min)
+                       : "above max=" + text(*pa.max)), child.source);
+        }
+    });
 }
 
 // ─── <stl> source inlining ───────────────────────────────────────────
@@ -1095,7 +1061,7 @@ void resolve_stl_imports(Document& doc, const P& provider,
             dir = dir_key_of(source_files[n.source.file].path);
         }
         const std::string key = resolve_import_key(a.src, dir);
-        if (key_escapes_root(key)) {
+        if (key_escapes_root(key) || provider.outside(key)) {
             fail("stl: `" + a.src + "` resolves outside the project root");
             continue;
         }
@@ -1184,7 +1150,7 @@ void resolve_texture_refs(Document& doc, const P& provider,
             dir = dir_key_of(source_files[n.source.file].path);
         }
         const std::string key = resolve_import_key(t->src, dir);
-        if (key_escapes_root(key)) {
+        if (key_escapes_root(key) || provider.outside(key)) {
             fail("texture: `" + t->src + "` resolves outside the project root");
             continue;
         }
@@ -1212,6 +1178,18 @@ void resolve_texture_refs(Document& doc, const P& provider,
             continue;
         }
 
+        // Whatever is read ends up in the output, so the file has to be
+        // what its name says: a text file renamed to .png is refused.
+        const std::string_view magic = mime == "image/png"
+            ? std::string_view("\x89PNG\r\n\x1a\n", 8)
+            : std::string_view("\xff\xd8\xff", 3);
+        if (!std::string_view(*rr.contents).starts_with(magic)) {
+            fail("texture: `" + t->src + "` is not a " +
+                 (mime == "image/png" ? "PNG" : "JPEG") +
+                 " image; give the path of one");
+            continue;
+        }
+
         t->data = base64_encode(*rr.contents);
         t->type = mime;
         t->src.clear();
@@ -1223,7 +1201,7 @@ void resolve_texture_refs(Document& doc, const P& provider,
 // mating instances) are now lowered by the bundler. Any remaining
 // instance with at/port outside an assembly context is an error.
 //
-// Also reject `<extrude>` attributes that the v0.1 engine cannot
+// Also reject `<extrude>` attributes that the engine cannot
 // honour: `scale`, `draft`, and `direction`. These were silently
 // ignored in earlier builds; rejecting them up front prevents users
 // from authoring tapered or downward extrudes that quietly render as
@@ -1240,7 +1218,7 @@ void check_unsupported_constructs(const Document& doc,
                 CompileError e;
                 e.category = CompileError::Composition;
                 e.message  = std::string(
-                    "instance `" + inst.ref_name +
+                    "instance `" + inst.tag() +
                     "` has at/port outside of <assembly> context");
                 e.source = n.source;
                 errors.push_back(std::move(e));
@@ -1353,7 +1331,7 @@ void check_unsupported_constructs(const Document& doc,
     }
 }
 
-// ─── <def> cycle detection (spec §3 / Block 3 B3.6) ─────────────────
+// ─── <def> cycle detection ───────────────────────────────────────────
 //
 // A self-referential def — `<def name="a"><a/></def>` — or a mutual
 // chain a→b→a expands forever. The flat evaluator already guards against
@@ -1365,16 +1343,10 @@ void check_unsupported_constructs(const Document& doc,
 //
 // We build the def→def reference graph (a def D has an edge to def E iff
 // D's body contains an instance ref resolving to E) and run a 3-colour
-// DFS for a back-edge. Resolution mirrors validate_param_overrides and
-// the engine's resolve_def_for_instance (closest named ancestor first,
-// then the bare ref). Only def→def edges participate — a use-site
+// DFS for a back-edge. Only def→def edges participate — a use-site
 // reference from a <part> body is not part of the graph, so ordinary
 // (acyclic) def composition is unaffected.
 void check_def_cycles(const Document& doc, std::vector<CompileError>& errors) {
-    auto resolve_def = [&](std::uint32_t node_idx,
-                            const std::string& ref) -> std::int64_t {
-        return resolve_instance_ref(doc, node_idx, ref);
-    };
     auto closest_def_ancestor = [&](std::uint32_t node_idx) -> std::int64_t {
         auto cur = doc.nodes[node_idx].parent;
         while (cur != NO_NODE) {
@@ -1400,7 +1372,7 @@ void check_def_cycles(const Document& doc, std::vector<CompileError>& errors) {
         const auto src = closest_def_ancestor(i);
         if (src < 0) continue;        // use-site ref, not a def→def edge
         const auto& ia = std::get<InstanceAttrs>(n.attrs);
-        const auto tgt = resolve_def(i, ia.ref_name);
+        const auto tgt = find_def(doc, ia.ref_name);
         if (tgt < 0) continue;        // unresolved ref reported elsewhere
         graph[static_cast<std::uint32_t>(src)]
             .push_back(static_cast<std::uint32_t>(tgt));
@@ -1474,7 +1446,7 @@ void check_def_cycles(const Document& doc, std::vector<CompileError>& errors) {
     }
 }
 
-// ─── Selector syntax validation (spec §13 / Block 3 B3.1) ───────────
+// ─── Selector syntax validation (spec §13) ───────────────────────────
 //
 // Selector grammar is static, so its SYNTAX is validated here at compile
 // time — a malformed `select` / `open` is a real, source-located error
@@ -1483,7 +1455,7 @@ void check_def_cycles(const Document& doc, std::vector<CompileError>& errors) {
 // silently falling back to "match everything"; rejecting it here
 // removes that path entirely. Geometric outcomes (e.g. a well-formed selector
 // that happens to match zero edges) remain engine-side warnings per
-// spec §13.5.
+// spec §14.2.
 void validate_selectors(const Document& doc, std::vector<CompileError>& errors) {
     auto err = [&](const std::string& msg, const SourceRange& src) {
         CompileError ce;
@@ -1532,10 +1504,14 @@ void validate_selectors(const Document& doc, std::vector<CompileError>& errors) 
             if (is_shell_keyword_form(open)) continue;   // legacy start/end
             auto sp = parse_selector(open);
             if (!sp.ok) {
-                err("shell open: " + sp.error, n.source);
+                err(open.find(':') != std::string::npos
+                        ? "shell open: " + sp.error
+                        : "shell open=\"" + open + "\": write `start`, `end`,"
+                          " `start end` or a face such as `face:normal=+z`",
+                    n.source);
             } else if (sp.selector.is_all()) {
                 err("shell open=\"all\" is invalid — it would remove every "
-                    "face and leave an empty mesh (spec §12.4)", n.source);
+                    "face and leave nothing", n.source);
             } else if (sp.selector.is_edge()) {
                 err("shell open expects a face selector (face:…) or the "
                     "`start`/`end` keywords, not an edge selector", n.source);
@@ -1550,26 +1526,36 @@ void validate_selectors(const Document& doc, std::vector<CompileError>& errors) 
 
 namespace {
 
+// A part or an assembly of nothing but params, ports and connections.
+void check_parts_build(const Document& doc, const detail::Modules& modules,
+                       detail::Diagnostics out) {
+    for (const auto& [file, m] : modules) {
+        for (const auto& [name, idx] : m.exports) {
+            const auto& part = doc.nodes[idx];
+            const bool assembly = part.type == NodeType::Assembly;
+            bool builds = false;
+            for (const auto& c : doc.children(idx)) {
+                builds |= c.type != NodeType::Param && c.type != NodeType::Port &&
+                          c.type != NodeType::Connect;
+            }
+            if (builds) continue;
+            detail::report_by_version(out, modules, file, CompileError::Schema,
+                std::string(assembly ? "<assembly" : "<part") + " name=\"" +
+                name + "\"> holds no geometry; put " +
+                (assembly ? "an instance of a part"
+                          : "a solid such as an <extrude>, or an instance,") +
+                " in it", part.source);
+        }
+    }
+}
+
 // Parse the entry source into `result.document`, forwarding parse errors.
 // Returns false (with errors populated) if parsing failed.
-bool parse_entry(CompileResult& result, std::string_view source) {
+bool parse_entry(CompileResult& result, std::string_view source,
+                 const CompileOptions& opts) {
     auto parsed = parse(source, /*file_id=*/0);
-    for (auto& e : parsed.errors) {
-        CompileError ce;
-        // Map every ParseError::Category to its CompileError peer
-        // (Expression / Validation otherwise silently collapse to
-        // Parse, hiding the parser's intent from diagnostic tools).
-        switch (e.category) {
-            case ParseError::Vocabulary: ce.category = CompileError::Vocabulary; break;
-            case ParseError::Schema:     ce.category = CompileError::Schema;     break;
-            case ParseError::Validation: ce.category = CompileError::Validation; break;
-            case ParseError::Expression: ce.category = CompileError::Schema;     break;
-            case ParseError::Parse:      ce.category = CompileError::Parse;      break;
-        }
-        ce.message = e.message;
-        ce.source  = e.source;
-        result.errors.push_back(std::move(ce));
-    }
+    for (auto& e : parsed.errors) result.errors.push_back(from_parser(e));
+    for (auto& w : parsed.warnings) result.warnings.push_back(from_parser(w));
     if (!parsed.ok()) return false;
     // Per spec §15.3: the compiler accepts every spec version it
     // implements (patch-level refinements included — patch releases add
@@ -1591,8 +1577,49 @@ bool parse_entry(CompileResult& result, std::string_view source) {
         result.errors.push_back(std::move(ce));
         return false;
     }
+    if (parsed.document.exports.empty()) {
+        result.errors.push_back({ CompileError::Schema,
+            "the file has no <part> and no <assembly>, so there is nothing to"
+            " build or import", { 0, 1, 1 } });
+        return false;
+    }
     result.document = std::move(parsed.document);
-    return true;
+    for (const auto& [name, value] : opts.params) {
+        auto& params = result.document.params;
+        const auto it = std::find_if(params.begin(), params.end(),
+            [&](const ParamDecl& p) { return p.name == name; });
+        if (it == params.end()) {
+            std::string known;
+            for (const auto& p : params) known += " `" + p.name + "`";
+            result.errors.push_back({ CompileError::Validation,
+                "`" + name + "` is not a param of the entry file, which " +
+                (known.empty() ? "declares none" : "declares" + known), {} });
+            continue;
+        }
+        // The same rules as for the value written in the file.
+        if (const auto problem = check_expression(value)) {
+            result.errors.push_back({ CompileError::Validation,
+                "`" + name + "=" + value + "`: " + problem->message, it->source });
+            continue;
+        }
+        it->value_expr = value;
+    }
+    // Ranges are checked on the values, whichever way they are written.
+    ExpressionEvaluator e;
+    for (const auto& p : result.document.params) {
+        std::vector<ExpressionError> errs;
+        const auto v = e.evaluate_number(p.value_expr, p.source, errs);
+        if (!v) continue;
+        e.set_param(p.name, *v);
+        const bool passed = std::any_of(opts.params.begin(), opts.params.end(),
+            [&](const auto& given) { return given.first == p.name; });
+        if (passed && ((p.min && *v < *p.min) || (p.max && *v > *p.max))) {
+            result.errors.push_back({ CompileError::Validation,
+                "`" + p.name + "=" + p.value_expr + "` is outside the range"
+                " the param declares", p.source });
+        }
+    }
+    return result.ok();
 }
 
 // Seed the entry as source_files[0] — UNLESS parse() already populated
@@ -1607,6 +1634,7 @@ void seed_entry_source(CompileResult& result, std::string_view source,
         entry_sf.id   = 0;
         entry_sf.path = std::string(entry_key);
         entry_sf.hash = content_hash(source);
+        entry_sf.version = result.document.meta.version;
         result.document.source_files = { entry_sf };
     }
 }
@@ -1615,40 +1643,50 @@ void seed_entry_source(CompileResult& result, std::string_view source,
 // param-snapshot through serialization. Shared by compile_string
 // (filesystem) and compile_in_memory (in-memory) — they differ only in
 // HOW imports were resolved before this runs, not in what happens after.
-void run_lowering(CompileResult& result, const CompileOptions& opts) {
+void run_lowering(CompileResult& result, const CompileOptions& opts,
+                   detail::ParamsByFile scopes, detail::Modules modules) {
+    const detail::Diagnostics out{ result.errors, result.warnings };
+    modules[0].version = spec_version_from_string(result.document.meta.version);
+    modules[0].mm_per_unit =
+        units_to_mm_scale(result.document.meta.units).value_or(1);
+
     // Every name in the merged document must stay coherent under the
     // entry's declared spec version (§15.2/§15.3) — checked before
     // unrolling so each offending site is reported once, not per clone.
-    check_entry_spec_vocabulary(result.document, result.errors);
+    check_entry_spec_vocabulary(result.document, modules, result.errors);
+    const bool vocabulary_ok = result.ok();
+    check_parts_build(result.document, modules, out);
+
+    // Files are namespaces: settle what every name means while each file's
+    // names are still its own.
+    detail::check_duplicate_names(result.document, modules, out);
+    if (vocabulary_ok) detail::resolve_names(result.document, modules, out);
+    const bool names_ok = result.ok();
 
     // Capture entry-file params before hoisting moves them into the body.
-    const auto entry_params = result.document.params;
+    scopes[0] = result.document.params;
+    detail::borrow_entry_params(result.document, modules, scopes,
+                                result.warnings);
+    detail::warn_changed_values(result.document, modules, scopes,
+                                result.warnings);
 
-    // <for> + <pattern> unrolling. Both share one cumulative UnrollBudget
-    // so a <for> nested in a <pattern> (or vice versa) charges the same
-    // pool — stops two stacked steps=100000 loops blowing past the
-    // per-loop caps to 1e10 nodes.
-    detail::UnrollBudget unroll_budget;
-    detail::unroll_for_elements(result.document, entry_params,
-                                 unroll_budget, result.errors);
-    detail::unroll_pattern_elements(result.document, entry_params,
-                                     unroll_budget, result.errors);
-
-    // Resolve Lua function-call attribute expressions eagerly (the flat
-    // engine has no Lua bridge). Bare param refs without `(` are left
-    // symbolic for the engine.
-    detail::resolve_lua_calls(result.document, entry_params, result.errors);
+    // <for> and <pattern> unrolling and script calls: the flat engine has
+    // neither. Plain param refs are left symbolic for the engine.
+    detail::evaluate_bodies(result.document, scopes, modules, out);
 
     // Assemblies — after unrolling so the compiler sees a flat instance list.
-    detail::compile_assemblies(result.document, entry_params,
-                                 result.errors, result.warnings);
+    if (names_ok) detail::compile_assemblies(result.document, scopes, modules, out);
 
     // Validate param min/max against instance overrides BEFORE hoisting,
-    // while entry_params is still the unmoved declaration list.
-    validate_param_overrides(result.document, entry_params, result.errors);
+    // while the entry's params are still the unmoved declaration list.
+    validate_param_overrides(result.document, scopes, result.errors);
+    detail::scale_imports(result.document, modules, result.warnings);
 
-    hoist_entry_params(result.document);
-    check_unsupported_constructs(result.document, result.errors);
+    hoist_params(result.document, scopes);
+    if (result.ok()) check_param_ranges(result.document, scopes, modules, out);
+    if (result.ok()) detail::check_undefined_params(result.document, modules, out);
+    // An assembly that was not compiled still holds its mates.
+    if (names_ok) check_unsupported_constructs(result.document, result.errors);
 
     // Reject self-referential / mutually-recursive defs at compile time
     // (the engine has a runtime depth guard too, but a source-located
@@ -1659,8 +1697,34 @@ void run_lowering(CompileResult& result, const CompileOptions& opts) {
     // select/open is a real error, not a silent engine fallback.
     validate_selectors(result.document, result.errors);
 
+    // A def used many times, or copied, says the same thing each time.
+    for (auto* list : { &result.errors, &result.warnings }) {
+        std::set<std::tuple<std::string, SourceFileId, std::uint32_t,
+                            std::uint32_t>> seen;
+        std::erase_if(*list, [&](const CompileError& d) {
+            return !seen.emplace(d.message, d.source.file, d.source.line,
+                                 d.source.column).second;
+        });
+    }
     if (!result.ok()) return;
 
+    // The version of each file goes with the list of sources.
+    if (!opts.include_source_map) {
+        const auto entry = result.document.meta.version;
+        const bool entry_old = spec_version_from_string(entry) < kSpecV04;
+        for (const auto& f : result.document.source_files) {
+            if (f.version.empty() ||
+                (spec_version_from_string(f.version) < kSpecV04) == entry_old) continue;
+            result.warnings.push_back({ CompileError::Schema,
+                "`" + f.path + "` is version " + f.version + " and the entry"
+                " file " + entry + ". Without its sources the output is read"
+                " as " + entry + " throughout, and what is a warning here can"
+                " be an error there. Keep the sources", {} });
+            break;
+        }
+    }
+
+    result.document.meta.compiled = true;
     SerializeOptions sopts;
     sopts.include_source_map = opts.include_source_map;
     result.flat_text = serialize(result.document, sopts);
@@ -1668,13 +1732,34 @@ void run_lowering(CompileResult& result, const CompileOptions& opts) {
 
 }  // namespace
 
-CompileResult compile_string(std::string_view source,
-                              const fs::path& base_dir,
-                              const CompileOptions& opts) {
+namespace {
+
+// A file of one mistake repeated must not fill the screen: the first
+// kMaxDiagnostics of each kind are kept and the rest counted.
+CompileResult with_few_diagnostics(CompileResult result) {
+    const auto cut = [](std::vector<CompileError>& list, const char* kind) {
+        if (list.size() <= cadml::kMaxDiagnostics) return;
+        CompileError more;
+        more.category = list[cadml::kMaxDiagnostics].category;
+        more.message = std::to_string(list.size() - cadml::kMaxDiagnostics) +
+                       " more " + kind + " are not shown";
+        list.resize(cadml::kMaxDiagnostics);
+        list.push_back(std::move(more));
+    };
+    cut(result.errors, "errors");
+    cut(result.warnings, "warnings");
+    return result;
+}
+
+CompileResult compile_text(std::string_view source,
+                           const fs::path& base_dir,
+                           const CompileOptions& opts) {
     CompileResult result;
-    if (!parse_entry(result, source)) return result;
+    if (!parse_entry(result, source, opts)) return result;
     seed_entry_source(result, source, "<entry>");
 
+    detail::ParamsByFile scopes;
+    detail::Modules modules;
     if (!base_dir.empty()) {
         // Filesystem-backed imports rooted at base_dir. The entry itself
         // was supplied as `source` (not read through the provider), and
@@ -1683,9 +1768,10 @@ CompileResult compile_string(std::string_view source,
         ImportContext ctx(
             spec_version_from_string(result.document.meta.version));
         ctx.source_files = result.document.source_files;
-        resolve_imports_into(result.document, ctx, provider,
-                              /*importing_dir_key=*/"");
+        merge_imports(result.document, ctx, provider, /*entry_dir_key=*/"");
         result.document.source_files = std::move(ctx.source_files);
+        scopes = std::move(ctx.scopes);
+        modules = std::move(ctx.modules);
         for (auto& e : ctx.errors)   result.errors.push_back(std::move(e));
         for (auto& w : ctx.warnings) result.warnings.push_back(std::move(w));
         resolve_stl_imports(result.document, provider,
@@ -1736,11 +1822,22 @@ CompileResult compile_string(std::string_view source,
         if (!result.ok()) return result;
     }
 
-    run_lowering(result, opts);
+    if (modules.empty()) describe_file(result.document, 0, 0, modules);
+    run_lowering(result, opts, std::move(scopes), std::move(modules));
     return result;
 }
 
-CompileResult compile_in_memory(const std::vector<InMemoryFile>& files,
+}  // namespace
+
+CompileResult compile_string(std::string_view source,
+                              const fs::path& base_dir,
+                              const CompileOptions& opts) {
+    return with_few_diagnostics(compile_text(source, base_dir, opts));
+}
+
+namespace {
+
+CompileResult compile_files(const std::vector<InMemoryFile>& files,
                                  std::string_view entry_path,
                                  const CompileOptions& opts) {
     CompileResult result;
@@ -1765,18 +1862,21 @@ CompileResult compile_in_memory(const std::vector<InMemoryFile>& files,
         return result;
     }
 
-    if (!parse_entry(result, *entry_src.contents)) return result;
+    if (!parse_entry(result, *entry_src.contents, opts)) return result;
     seed_entry_source(result, *entry_src.contents, entry_key);
 
     ImportContext ctx(
         spec_version_from_string(result.document.meta.version));
+    const std::string root = dir_key_of(entry_key);
+    if (ctx.entry_spec >= kSpecV04) provider.set_root(root);
     ctx.source_files = result.document.source_files;
     // Register the entry as file 0 in both maps so a self-import or a
     // diamond back to the entry is detected / reuses id 0.
     ctx.visited.insert(entry_key);
+    ctx.visited_real.insert(entry_src.real.empty() ? entry_key
+                                                   : entry_src.real);
     ctx.seen.emplace(entry_key, static_cast<SourceFileId>(0));
-    resolve_imports_into(result.document, ctx, provider,
-                          dir_key_of(entry_key));
+    merge_imports(result.document, ctx, provider, root);
     result.document.source_files = std::move(ctx.source_files);
     for (auto& e : ctx.errors)   result.errors.push_back(std::move(e));
     for (auto& w : ctx.warnings) result.warnings.push_back(std::move(w));
@@ -1785,8 +1885,25 @@ CompileResult compile_in_memory(const std::vector<InMemoryFile>& files,
     resolve_texture_refs(result.document, provider,
                           result.document.source_files, result.errors);
 
-    run_lowering(result, opts);
+    // Older entries could always reach them here, though not on a disk.
+    provider.set_root(root);
+    for (const auto& f : result.document.source_files) {
+        if (f.id == 0 || ctx.entry_spec >= kSpecV04 || !provider.outside(f.path)) continue;
+        result.warnings.push_back({ CompileError::Import,
+            "`" + f.path + "` is imported from outside the entry file's"
+            " folder; this is an error from version 0.4", { f.id, 1, 1 } });
+    }
+
+    run_lowering(result, opts, std::move(ctx.scopes), std::move(ctx.modules));
     return result;
+}
+
+}  // namespace
+
+CompileResult compile_in_memory(const std::vector<InMemoryFile>& files,
+                                 std::string_view entry_path,
+                                 const CompileOptions& opts) {
+    return with_few_diagnostics(compile_files(files, entry_path, opts));
 }
 
 CompileResult compile_file(const fs::path& entry, const CompileOptions& opts) {
@@ -1847,8 +1964,10 @@ CompileResult compile_file(const fs::path& entry, const CompileOptions& opts) {
 
     result = compile_string(content, base_dir, opts);
 
-    // Replace the synthetic "<entry>" path with the real filename.
-    if (!result.document.source_files.empty()) {
+    // Replace the synthetic "<entry>" path with the real filename. Compiled
+    // input brings its own table, which still names the original sources.
+    if (!result.document.source_files.empty() &&
+        result.document.source_files[0].path == "<entry>") {
         result.document.source_files[0].path =
             entry.filename().generic_string();
         // Re-emit if source map is enabled (path went into the output).

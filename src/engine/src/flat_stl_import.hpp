@@ -18,6 +18,7 @@ namespace cadml::engine::detail {
 struct StlParse {
     FlatMesh    mesh;
     bool        ok = false;
+    bool        too_large = false;   // more than kMaxStlTriangles
     std::string error;
 };
 

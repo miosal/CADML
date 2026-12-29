@@ -8,6 +8,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <string>
@@ -228,7 +229,7 @@ TEST(FlatTopology, CubeAggregatesMatchAnalytic) {
     for (const auto& e : t.elements) {
         if (e.tag == "extrude") {
             saw_extrude = true;
-            EXPECT_NEAR(e.volume_mm3, 1000.0, 1e-6);
+            EXPECT_NEAR(e.surface_area_mm2, 600.0, 1e-6);
         }
     }
     EXPECT_TRUE(saw_extrude);
@@ -248,7 +249,28 @@ TEST(FlatDiff, IdenticalDocumentsAreAllEqual) {
     EXPECT_TRUE(d.entries[0].in_a);
     EXPECT_TRUE(d.entries[0].in_b);
     EXPECT_NEAR(d.entries[0].volume_a, d.entries[0].volume_b, 1e-9);
-    EXPECT_NEAR(d.entries[0].center_shift_mm, 0.0, 1e-6);
+}
+
+TEST(FlatDiff, TheSameVolumeInAnotherPlaceDiffers) {
+    auto block = [](const char* w, const char* h) {
+        return eval(std::string("version 0.4\n<part name=\"p\"><extrude height=\"10\">"
+                    "<rect x=\"0\" y=\"0\" width=\"") + w + "\" height=\"" + h +
+                    "\"/></extrude></part>");
+    };
+    const auto a = block("40", "30");
+    const auto same = flat_diff(a, a);
+    EXPECT_TRUE(same.entries[0].comparable);
+    EXPECT_EQ(same.entries[0].differing_volume, 0.0);
+
+    // 40 x 30 against 30 x 40: they share 30 x 30.
+    const auto turned = flat_diff(a, block("30", "40"));
+    EXPECT_NEAR(turned.entries[0].volume_a, turned.entries[0].volume_b, 1e-9);
+    EXPECT_TRUE(turned.entries[0].comparable);
+    EXPECT_NEAR(turned.entries[0].differing_volume, 6000.0, 1e-6);
+
+    auto open = block("30", "40");
+    open.parts[0].mesh.indices.resize(open.parts[0].mesh.indices.size() - 3);
+    EXPECT_FALSE(flat_diff(a, open).entries[0].comparable);
 }
 
 TEST(FlatDiff, AddedAndRemovedPartsTracked) {
@@ -287,30 +309,395 @@ TEST(FlatDiff, ResizeShowsVolumeDelta) {
     EXPECT_NEAR(d.entries[0].volume_b, 2000.0, 1e-6);
 }
 
-// ── Cylindrical-feature inventory ────────────────────────────────────
+// ── Hole inventory ───────────────────────────────────────────────────
 
-TEST(FlatHoles, DrilledHoleInBoxIsDetected) {
-    // 10x10x10 box with a 2 mm dia hole drilled through the +Z face
-    // for 10 mm. The <difference>'s second child is the drill cylinder.
-    auto cr = cadml::compile::compile_string(
+namespace {
+
+cadml::engine::HoleReport holes(std::string_view src) {
+    auto cr = compile_string(src);
+    EXPECT_TRUE(cr.ok()) << (cr.errors.empty() ? "" : cr.errors[0].message);
+    auto er = evaluate_flat(cr.document);
+    EXPECT_TRUE(er.ok()) << (er.errors.empty() ? "" : er.errors[0].message);
+    return cadml::engine::flat_holes(cr.document, er);
+}
+
+}  // namespace
+
+TEST(FlatHoles, DepthIsTheMaterialNotTheCutter) {
+    // A 7 long cutter through a 5 thick plate.
+    auto rep = holes(
         "version 0.1\n"
-        "param hole-d = 2\n"
-        "param hole-h = 10\n"
-        "<part name=\"box\">"
-        "<difference>"
-        "  <extrude height=\"10\"><rect x=\"0\" y=\"0\" width=\"10\" height=\"10\"/></extrude>"
-        "  <group transform=\"translate(5, 5, 0)\">"
-        "    <extrude height=\"{hole-h}\"><circle r=\"{hole-d / 2}\"/></extrude>"
+        "<part name=\"box\"><difference>"
+        "  <extrude height=\"5\"><rect x=\"0\" y=\"0\" width=\"10\" height=\"10\"/></extrude>"
+        "  <group transform=\"translate(5, 5, -1)\">"
+        "    <extrude height=\"7\"><circle r=\"1\"/></extrude>"
         "  </group>"
+        "</difference></part>");
+    ASSERT_EQ(rep.entries.size(), 1u);
+    const auto& h = rep.entries[0];
+    EXPECT_EQ(h.part_name, "box");
+    EXPECT_NEAR(h.diameter, 2.0, 1e-6);
+    EXPECT_NEAR(h.depth, 5.0, 1e-6);
+    EXPECT_TRUE(h.through);
+    EXPECT_EQ(h.axis, "z");
+    EXPECT_NEAR(h.at[0], 5.0, 1e-6);
+    EXPECT_NEAR(h.at[1], 5.0, 1e-6);
+    EXPECT_NEAR(h.at[2], 5.0, 1e-6);
+}
+
+TEST(FlatHoles, BlindHoleHasAFloorAndItsMouthIsTheOpenEnd) {
+    // The cutter starts 2 above the bottom of a 5 thick plate.
+    auto rep = holes(
+        "version 0.1\n"
+        "<part><difference>"
+        "  <extrude height=\"5\"><rect x=\"0\" y=\"0\" width=\"10\" height=\"10\"/></extrude>"
+        "  <group transform=\"translate(5, 5, 2)\">"
+        "    <extrude height=\"5\"><circle r=\"1.5\"/></extrude>"
+        "  </group>"
+        "</difference></part>");
+    ASSERT_EQ(rep.entries.size(), 1u);
+    EXPECT_NEAR(rep.entries[0].diameter, 3.0, 1e-6);
+    EXPECT_NEAR(rep.entries[0].depth, 3.0, 1e-6);
+    EXPECT_FALSE(rep.entries[0].through);
+    EXPECT_NEAR(rep.entries[0].at[2], 5.0, 1e-6);
+}
+
+TEST(FlatHoles, HolesCutByDefInstancesAreEachCounted) {
+    // One def used twice, once with its radius overridden.
+    auto rep = holes(
+        "version 0.3\n"
+        "<def name=\"hole\">"
+        "  <param name=\"r\" value=\"1\"/>"
+        "  <group transform=\"translate(0,0,-1)\">"
+        "    <extrude height=\"7\"><circle r=\"{r}\"/></extrude></group>"
+        "</def>"
+        "<part name=\"plate\"><difference>"
+        "  <extrude height=\"5\"><rect x=\"0\" y=\"0\" width=\"30\" height=\"10\"/></extrude>"
+        "  <group transform=\"translate(5,5,0)\"><hole/></group>"
+        "  <group transform=\"translate(20,5,0)\"><hole r=\"3\"/></group>"
+        "</difference></part>");
+    ASSERT_EQ(rep.entries.size(), 2u);
+    EXPECT_NEAR(rep.entries[0].diameter, 2.0, 1e-6);
+    EXPECT_NEAR(rep.entries[0].at[0], 5.0, 1e-6);
+    EXPECT_NEAR(rep.entries[1].diameter, 6.0, 1e-6);
+    EXPECT_NEAR(rep.entries[1].at[0], 20.0, 1e-6);
+    for (const auto& h : rep.entries) {
+        EXPECT_NEAR(h.depth, 5.0, 1e-6);
+        EXPECT_TRUE(h.through);
+    }
+}
+
+TEST(FlatHoles, HoleAcrossACavityIsOneHoleForEachWall) {
+    // A cross hole through both 2 thick walls of a hollow box.
+    auto rep = holes(
+        "version 0.1\n"
+        "<part><difference>"
+        "  <extrude height=\"10\"><rect x=\"0\" y=\"0\" width=\"20\" height=\"10\"/></extrude>"
+        "  <group transform=\"translate(2, 2, 2)\">"
+        "    <extrude height=\"10\"><rect x=\"0\" y=\"0\" width=\"16\" height=\"6\"/></extrude></group>"
+        "  <group transform=\"translate(-5, 5, 5) rotate(90, 0, 1, 0)\">"
+        "    <extrude height=\"30\"><circle r=\"1\"/></extrude></group>"
+        "</difference></part>");
+    ASSERT_EQ(rep.entries.size(), 2u);
+    for (const auto& h : rep.entries) {
+        EXPECT_EQ(h.axis, "x");
+        EXPECT_NEAR(h.depth, 2.0, 1e-6);
+        EXPECT_TRUE(h.through);
+    }
+    EXPECT_NEAR(rep.entries[0].at[0], 2.0, 1e-6);
+    EXPECT_NEAR(rep.entries[1].at[0], 20.0, 1e-6);
+}
+
+TEST(FlatHoles, ANotchInAnEdgeIsNotAHole) {
+    // The cutter stands on the edge of the plate: half of it cuts.
+    auto rep = holes(
+        "version 0.4\n<part name=\"p\"><difference>"
+        "<extrude height=\"10\"><rect width=\"40\" height=\"30\"/></extrude>"
+        "<group transform=\"translate(0, 10, -1)\">"
+        "<extrude height=\"12\"><circle r=\"2\"/></extrude></group>"
+        "<group transform=\"translate(1.5, 20, -1)\">"
+        "<extrude height=\"12\"><circle r=\"2\"/></extrude></group>"
+        "</difference></part>");
+    // The second one is three quarters inside the plate and still a hole.
+    ASSERT_EQ(rep.entries.size(), 1u);
+    EXPECT_NEAR(rep.entries[0].at[1], 20.0, 1e-6);
+}
+
+TEST(FlatHoles, ASlantedHoleIsMeasuredAlongItsAxis) {
+    // 30 degrees from upright through a 10 thick plate: 10 / cos 30.
+    auto rep = holes(
+        "version 0.4\n<part name=\"p\"><difference>"
+        "<extrude height=\"10\"><rect width=\"40\" height=\"30\"/></extrude>"
+        "<group transform=\"translate(20, 15, 5) rotate(30, 0, 1, 0) translate(0, 0, -20)\">"
+        "<extrude height=\"40\"><circle r=\"2\"/></extrude></group>"
+        "</difference></part>");
+    ASSERT_EQ(rep.entries.size(), 1u);
+    const auto& h = rep.entries[0];
+    EXPECT_NEAR(h.depth, 10 / std::cos(std::acos(-1.0) / 6), 1e-6);
+    EXPECT_TRUE(h.through);
+    // The mouth is where the axis leaves the top face.
+    EXPECT_NEAR(h.at[2], 10.0, 1e-6);
+    EXPECT_NEAR(h.at[0], 20 + 5 * std::tan(std::acos(-1.0) / 6), 1e-6);
+    EXPECT_NEAR(h.at[1], 15.0, 1e-6);
+}
+
+TEST(FlatHoles, PatternedHolesKeepTheirAxis) {
+    auto rep = holes(
+        "version 0.1\n<part>"
+        "<difference>"
+        "  <group transform=\"translate(0, 0, -5)\">"
+        "  <extrude height=\"10\"><rect x=\"-20\" y=\"0\" width=\"40\" height=\"10\"/></extrude>"
+        "  </group>"
+        "  <pattern type=\"circular\" count=\"4\" axis=\"y\">"
+        "    <group transform=\"translate(15, -1, 0) rotate(-90, 1, 0, 0)\">"
+        "      <extrude height=\"12\"><circle r=\"1\"/></extrude>"
+        "    </group>"
+        "  </pattern>"
         "</difference>"
         "</part>");
-    ASSERT_TRUE(cr.ok()) << (cr.errors.empty() ? "" : cr.errors[0].message);
-    auto rep = cadml::engine::flat_holes(cr.document);
+    // Of the four places the pattern puts the cutter, two are inside the
+    // plate.
+    ASSERT_EQ(rep.entries.size(), 2u);
+    for (const auto& e : rep.entries) {
+        EXPECT_EQ(e.axis, "y");
+        EXPECT_NEAR(e.depth, 10.0, 1e-6);
+    }
+}
+
+TEST(FlatHoles, PinsAndBodiesAreNotHoles) {
+    // The cylinder the hole is drilled into, and a pin added to it.
+    auto rep = holes(
+        "version 0.1\n<part>"
+        "<difference>"
+        "  <union>"
+        "    <extrude height=\"10\"><circle r=\"5\"/></extrude>"
+        "    <group transform=\"translate(3,0,0)\">"
+        "      <extrude height=\"15\"><circle r=\"0.5\"/></extrude></group>"
+        "  </union>"
+        "  <extrude height=\"10\"><circle r=\"1\"/></extrude>"
+        "</difference>"
+        "</part>");
     ASSERT_EQ(rep.entries.size(), 1u);
-    EXPECT_EQ(rep.entries[0].role, "drilled");
-    EXPECT_NEAR(rep.entries[0].diameter_mm, 2.0,  1e-6);
-    EXPECT_NEAR(rep.entries[0].depth_mm,    10.0, 1e-6);
-    EXPECT_TRUE(rep.entries[0].error_hint.empty());
+    EXPECT_NEAR(rep.entries[0].diameter, 2.0, 1e-6);
+}
+
+// A 10 thick plate with `cutters` taken out.
+cadml::engine::HoleReport holes_of(const std::string& cutters,
+                                   const std::string& defs = "") {
+    return holes("version 0.4\n" + defs + "<part name=\"p\"><difference>"
+        "<extrude height=\"10\"><rect x=\"-20\" y=\"-20\" width=\"40\""
+        " height=\"40\"/></extrude>" + cutters + "</difference></part>");
+}
+
+TEST(FlatHoles, ACountersunkHoleIsListed) {
+    const auto rep = holes_of(
+        "<group transform=\"translate(0, 0, -1)\"><extrude height=\"12\">"
+        "<circle r=\"2.25\"/></extrude></group>"
+        "<group transform=\"translate(0, 0, 7.75)\"><revolve axis=\"z\">"
+        "<path d=\"M 0,0 L 2.25,0 5.5,3.25 0,3.25 Z\"/></revolve></group>");
+    ASSERT_EQ(rep.entries.size(), 1u);
+    EXPECT_EQ(rep.unread, 0u);
+    EXPECT_TRUE(rep.entries[0].through);
+    EXPECT_NEAR(rep.entries[0].diameter, 4.5, 1e-9);
+    EXPECT_NEAR(rep.entries[0].depth, 7.75, 0.005);
+}
+
+const char* const kDrill =
+    "<def name=\"drill\"><param name=\"r\" value=\"1\"/>"
+    "<param name=\"len\" value=\"1\"/>"
+    "<extrude height=\"{len}\"><circle r=\"{r}\"/></extrude></def>";
+
+TEST(FlatHoles, OneDefForABoreAndItsCounterbore) {
+    const auto rep = holes_of(
+        "<group transform=\"translate(0, 0, -1)\"><drill r=\"1.5\" len=\"12\"/>"
+        "</group><group transform=\"translate(0, 0, 8)\"><drill r=\"3\""
+        " len=\"3\"/></group>", kDrill);
+    ASSERT_EQ(rep.entries.size(), 2u);
+    EXPECT_NEAR(rep.entries[0].diameter, 3, 1e-9);
+    EXPECT_NEAR(rep.entries[0].depth, 8, 1e-9);
+    EXPECT_TRUE(rep.entries[0].through);
+    EXPECT_NEAR(rep.entries[1].diameter, 6, 1e-9);
+    EXPECT_NEAR(rep.entries[1].depth, 2, 1e-9);
+    EXPECT_FALSE(rep.entries[1].through);
+}
+
+TEST(FlatHoles, OneDefForABossAndTheHoleThroughIt) {
+    const auto rep = holes(
+        std::string("version 0.4\n") + kDrill +
+        "<part name=\"p\"><difference><drill r=\"4\" len=\"10\"/>"
+        "<group transform=\"translate(0, 0, -1)\"><drill r=\"2\" len=\"12\"/>"
+        "</group></difference></part>");
+    ASSERT_EQ(rep.entries.size(), 1u);
+    EXPECT_NEAR(rep.entries[0].diameter, 4, 1e-9);
+    EXPECT_TRUE(rep.entries[0].through);
+    EXPECT_EQ(rep.unread, 0u);
+}
+
+TEST(FlatHoles, HolesOfOneDefThatCrossAreNotOneWall) {
+    const auto rep = holes_of(
+        "<group transform=\"translate(0, 0, -1)\"><drill r=\"3\" len=\"12\"/>"
+        "</group><group transform=\"translate(-21, 0, 5) rotate(90, 0, 1, 0)\">"
+        "<drill r=\"2\" len=\"42\"/></group>", kDrill);
+    ASSERT_EQ(rep.entries.size(), 3u);
+    EXPECT_EQ(rep.entries[0].axis, "x");
+    EXPECT_EQ(rep.entries[1].axis, "z");
+    EXPECT_EQ(rep.entries[2].axis, "x");
+    EXPECT_NEAR(rep.entries[1].depth, 10, 1e-9);
+}
+
+TEST(FlatHoles, AHoleCrossedByAnotherCutIsListed) {
+    const std::string down =
+        "<group transform=\"translate(0, 0, -1)\"><extrude height=\"12\">"
+        "<circle r=\"2\"/></extrude></group>";
+    const std::string drill_across =
+        "<group transform=\"translate(-40, 0, 5) rotate(90, 0, 1, 0)\">"
+        "<extrude height=\"80\"><circle r=\"1\"/></extrude></group>";
+    const std::string slot =
+        "<group transform=\"translate(-40, -0.5, 4)\"><extrude height=\"2\">"
+        "<rect width=\"80\" height=\"1\"/></extrude></group>";
+    for (const auto& across : { drill_across, slot }) {
+        const auto rep = holes_of(down + across);
+        int found = 0;
+        for (const auto& h : rep.entries) {
+            if (h.axis != "z") continue;
+            ++found;
+            EXPECT_NEAR(h.diameter, 4, 1e-9);
+            EXPECT_NEAR(h.depth, 10, 1e-9);
+            EXPECT_TRUE(h.through);
+        }
+        EXPECT_EQ(found, 1) << across;
+        EXPECT_EQ(rep.unread, 0u);
+    }
+    // A wider one leaves two holes, above and below it.
+    const auto wide = holes_of(down +
+        "<group transform=\"translate(-40, 0, 5) rotate(90, 0, 1, 0)\">"
+        "<extrude height=\"80\"><circle r=\"3\"/></extrude></group>");
+    EXPECT_EQ(wide.entries.size(), 3u);
+    EXPECT_EQ(wide.unread, 0u);
+}
+
+TEST(FlatHoles, WhatIsNotRoundIsCounted) {
+    const auto rep = holes_of(
+        "<group transform=\"scale(1, 2, 1)\"><group transform=\"translate(0, 0, -1)\">"
+        "<extrude height=\"12\"><circle r=\"3\"/></extrude></group></group>");
+    EXPECT_TRUE(rep.entries.empty());
+    EXPECT_EQ(rep.unread, 1u);
+}
+
+TEST(FlatHoles, WhatAnotherSolidClosesIsNotThrough) {
+    const auto drilled = [](const std::string& added) {
+        return holes("version 0.4\n<part name=\"p\"><difference>"
+            "<extrude height=\"10\"><rect width=\"60\" height=\"40\"/></extrude>"
+            "<group transform=\"translate(30, 20, -1)\">"
+            "<extrude height=\"12\"><circle r=\"3\"/></extrude></group>"
+            "</difference>" + added + "</part>").entries;
+    };
+    // A plug in the middle, wider than the hole or just as wide.
+    for (const std::string plug : {
+            "<rect x=\"25\" y=\"15\" width=\"10\" height=\"10\"/>",
+            "<circle cx=\"30\" cy=\"20\" r=\"3\"/>" }) {
+        const auto two = drilled("<group transform=\"translate(0, 0, 2)\">"
+                                 "<extrude height=\"3\">" + plug + "</extrude></group>");
+        ASSERT_EQ(two.size(), 2u) << plug;
+        EXPECT_NEAR(two[0].depth, 2, 1e-6);
+        EXPECT_NEAR(two[0].at[2], 0, 1e-6);
+        EXPECT_NEAR(two[1].depth, 5, 1e-6);
+        EXPECT_NEAR(two[1].at[2], 10, 1e-6);
+        for (const auto& h : two) EXPECT_FALSE(h.through || h.closed);
+    }
+    // A plate under it closes one end; a rib beside its middle does not.
+    const auto plate = drilled("<group transform=\"translate(0, 0, -2)\">"
+        "<extrude height=\"2\"><rect width=\"60\" height=\"40\"/></extrude></group>");
+    ASSERT_EQ(plate.size(), 1u);
+    EXPECT_FALSE(plate[0].through);
+    EXPECT_NEAR(plate[0].at[2], 10, 1e-6);
+    const auto rib = drilled("<group transform=\"translate(0, 0, 10)\">"
+        "<extrude height=\"5\"><rect width=\"60\" height=\"18\"/></extrude></group>");
+    ASSERT_EQ(rib.size(), 1u);
+    EXPECT_TRUE(rib[0].through);
+}
+
+TEST(FlatHoles, APostInAPocketLeavesItOpenAtTheSide) {
+    const auto pocket = [](const std::string& post_in_cutter,
+                           const std::string& post_added) {
+        return holes("version 0.4\n<part name=\"p\"><difference>"
+            "<extrude height=\"10\"><rect width=\"40\" height=\"40\"/></extrude>"
+            "<group transform=\"translate(20, 20, 2)\"><difference>"
+            "<extrude height=\"9\"><circle r=\"5\"/></extrude>" + post_in_cutter +
+            "</difference></group></difference>" + post_added + "</part>").entries;
+    };
+    const auto post = [](double r, double height) {
+        return "<group transform=\"translate(20, 20, 1)\"><extrude height=\"" +
+               std::to_string(height - 1) + "\"><circle r=\"" +
+               std::to_string(r) + "\"/></extrude></group>";
+    };
+    for (const auto& found : {
+            pocket("<extrude height=\"9\"><circle r=\"3\"/></extrude>", ""),
+            pocket("<extrude height=\"9\"><circle r=\"4.6\"/></extrude>", ""),
+            pocket("<extrude height=\"9\"><circle r=\"4.95\"/></extrude>", ""),
+            pocket("", post(1, 10)), pocket("", post(1, 7)), pocket("", post(4, 12)) }) {
+        ASSERT_EQ(found.size(), 1u);
+        EXPECT_NEAR(found[0].diameter, 10, 1e-6);
+        EXPECT_NEAR(found[0].depth, 8, 1e-6);
+        EXPECT_FALSE(found[0].through || found[0].closed);
+        EXPECT_NEAR(found[0].at[2], 10, 1e-6);
+    }
+}
+
+TEST(FlatHoles, ADrillPointIsAFloor) {
+    const auto drilled = [](double plate, const std::string& tip) {
+        return holes("version 0.4\n<part name=\"p\"><difference>"
+            "<extrude height=\"" + std::to_string(plate) + "\">"
+            "<rect width=\"40\" height=\"40\"/></extrude>"
+            "<group transform=\"translate(20, 20, 0)\"><union>"
+            "<group transform=\"translate(0, 0, 3)\">"
+            "<extrude height=\"20\"><circle r=\"3\"/></extrude></group>"
+            "<revolve axis=\"z\"><path d=\"" + tip + "\"/></revolve>"
+            "</union></group></difference></part>").entries;
+    };
+    const auto blind = drilled(10, "M 0,1 L 3,3 0,4 Z");
+    ASSERT_EQ(blind.size(), 1u);
+    EXPECT_FALSE(blind[0].through || blind[0].closed);
+    EXPECT_NEAR(blind[0].at[2], 10, 1e-6);
+    // The same cone cut off by the underside, and one down to a pilot hole.
+    for (const std::string tip : { "M 0,-1 L 3,3 0,4 Z",
+                                   "M 0,-1 L 1,-1 1,1 3,3 0,4 Z" }) {
+        const auto open = drilled(10, tip);
+        ASSERT_EQ(open.size(), 1u) << tip;
+        EXPECT_TRUE(open[0].through) << tip;
+    }
+}
+
+TEST(FlatHoles, AHoleThatEndsOnAGapIsThrough) {
+    const auto rep = holes("version 0.4\n<part name=\"p\"><difference>"
+        "<extrude height=\"10\"><rect width=\"40\" height=\"40\"/></extrude>"
+        "<group transform=\"translate(10, 10, 4)\">"
+        "<extrude height=\"1\"><rect width=\"20\" height=\"20\"/></extrude></group>"
+        "<group transform=\"translate(20, 20, 4.5)\">"
+        "<extrude height=\"9\"><circle r=\"4\"/></extrude></group>"
+        "</difference></part>");
+    ASSERT_EQ(rep.entries.size(), 1u);
+    EXPECT_TRUE(rep.entries[0].through);
+    EXPECT_NEAR(rep.entries[0].depth, 5, 1e-6);
+}
+
+TEST(FlatHoles, ACavityHasNoMouth) {
+    const auto rep = holes("version 0.4\n<part name=\"p\"><difference>"
+        "<extrude height=\"10\"><rect width=\"60\" height=\"40\"/></extrude>"
+        "<group transform=\"translate(30, 20, 2)\">"
+        "<extrude height=\"6\"><circle r=\"3\"/></extrude></group>"
+        "</difference></part>");
+    ASSERT_EQ(rep.entries.size(), 1u);
+    EXPECT_TRUE(rep.entries[0].closed);
+    EXPECT_FALSE(rep.entries[0].through);
+    EXPECT_NEAR(rep.entries[0].depth, 6, 1e-6);
+}
+
+TEST(FlatHoles, PartWithoutHolesHasNone) {
+    auto rep = holes(
+        "version 0.1\n<part><extrude height=\"1\">"
+        "<rect x=\"0\" y=\"0\" width=\"1\" height=\"1\"/></extrude></part>");
+    EXPECT_TRUE(rep.entries.empty());
 }
 
 // ── Wall thickness ───────────────────────────────────────────────────
@@ -329,64 +716,69 @@ TEST(FlatWalls, HollowBoxThicknessMatchesWall) {
         "</part>");
     ASSERT_TRUE(er.ok());
     auto r = cadml::engine::flat_wall_thickness(er.parts[0].mesh);
-    EXPECT_GT(r.samples_with_hit, 0u);
-    // Wall is 2 mm perpendicular. An axis-aligned rect+extrude has
-    // only corner / edge vertices in its Manifold representation
-    // (no face-interior vertices) so per-vertex normals are diagonal
-    // averages of incident face normals. The inward ray travels at
-    // an angle and the path length depends on which wall it hits
-    // first — values can range from 2 (perpendicular wall hit) to
-    // ~2*sqrt(3) (cube-diagonal corner hit) up to a full body span
-    // when the ray crosses the cavity. Just sanity-check that the
-    // numbers are positive and finite, and that the minimum isn't
-    // smaller than the actual wall thickness.
-    EXPECT_GE(r.min_mm, 1.99);
-    EXPECT_GT(r.median_mm, 0);
-    EXPECT_GT(r.max_mm, 0);
-    EXPECT_LT(r.max_mm, 30.0);   // sanity — no infinities
+    EXPECT_EQ(r.samples_with_no_hit, 0u);
+    EXPECT_NEAR(r.min_mm, 2.0, 1e-9);
+    EXPECT_LT(r.max_mm, 30.0);
 }
 
-TEST(FlatHoles, AxisFollowsAncestorRotation) {
-    // Local +z extrude wrapped in a group that rotates -90° about X.
-    // World-frame axis must come out as +y, NOT the local +z.
-    auto cr = cadml::compile::compile_string(
-        "version 0.1\n<part>"
-        "<difference>"
-        "  <extrude height=\"10\"><rect x=\"0\" y=\"0\" width=\"10\" height=\"10\"/></extrude>"
-        "  <group transform=\"rotate(-90, 1, 0, 0)\">"
-        "    <extrude height=\"5\"><circle r=\"1\"/></extrude>"
-        "  </group>"
-        "</difference>"
-        "</part>");
-    ASSERT_TRUE(cr.ok()) << (cr.errors.empty() ? "" : cr.errors[0].message);
-    auto rep = cadml::engine::flat_holes(cr.document);
-    ASSERT_EQ(rep.entries.size(), 1u);
-    EXPECT_EQ(rep.entries[0].axis, "+y");
-}
-
-TEST(FlatHoles, AxisIsInvariantUnderPatternAxisRotation) {
-    // Circular pattern about Y wrapping a rotate-X-90 + +z extrude.
-    // Every unrolled instance's axis should remain +y in world (Y
-    // rotation preserves the Y axis itself). The pre-fix tool put the
-    // 4 instances at ±x/±y because it composed transforms outer-first
-    // instead of inner-first.
-    auto cr = cadml::compile::compile_string(
-        "version 0.1\n<part>"
-        "<difference>"
-        "  <extrude height=\"10\"><rect x=\"0\" y=\"0\" width=\"40\" height=\"40\"/></extrude>"
-        "  <pattern type=\"circular\" count=\"4\" axis=\"y\">"
-        "    <group transform=\"translate(15, 5, 0) rotate(-90, 1, 0, 0)\">"
-        "      <extrude height=\"5\"><circle r=\"1\"/></extrude>"
-        "    </group>"
-        "  </pattern>"
-        "</difference>"
-        "</part>");
-    ASSERT_TRUE(cr.ok()) << (cr.errors.empty() ? "" : cr.errors[0].message);
-    auto rep = cadml::engine::flat_holes(cr.document);
-    EXPECT_EQ(rep.entries.size(), 4u);
-    for (const auto& e : rep.entries) {
-        EXPECT_EQ(e.axis, "+y");
+TEST(FlatWallThickness, ARayThroughASeamStillHits) {
+    for (const std::string segments : { "16", "40", "64" }) {
+        for (const std::string turn : { "0, 0, 0, 1", "30, 1, 2, 0.5" }) {
+            const auto er = eval(
+                "version 0.4\n<part name=\"p\"><group transform=\"rotate(" +
+                turn + ")\"><extrude height=\"10\"><circle r=\"5\" segments=\"" +
+                segments + "\"/></extrude></group></part>");
+            ASSERT_TRUE(er.ok());
+            const auto r = cadml::engine::flat_wall_thickness(er.parts[0].mesh);
+            EXPECT_EQ(r.samples_with_no_hit, 0u) << segments << " " << turn;
+        }
     }
+}
+
+TEST(FlatWallThickness, ACubeIsAsThickAsItsSide) {
+    auto er = eval(
+        "version 0.4\n<part name=\"p\"><extrude height=\"10\">"
+        "<rect width=\"10\" height=\"10\"/></extrude></part>");
+    ASSERT_TRUE(er.ok());
+    const auto r = cadml::engine::flat_wall_thickness(er.parts[0].mesh);
+    EXPECT_EQ(r.samples, 48u);
+    EXPECT_EQ(r.samples_with_hit, 48u);
+    EXPECT_NEAR(r.min_mm, 10.0, 1e-9);
+    EXPECT_NEAR(r.max_mm, 10.0, 1e-9);
+}
+
+TEST(FlatWallThickness, FindsAThinWebBetweenTwoFlatFaces) {
+    // Two pockets 0.3 apart. The web has vertices only at its corners.
+    auto er = eval(
+        "version 0.4\n<part name=\"p\"><difference>"
+        "<extrude height=\"10\"><rect width=\"40\" height=\"30\"/></extrude>"
+        "<group transform=\"translate(5,5,-1)\"><extrude height=\"12\">"
+        "<rect width=\"10\" height=\"20\"/></extrude></group>"
+        "<group transform=\"translate(15.3,5,-1)\"><extrude height=\"12\">"
+        "<rect width=\"10\" height=\"20\"/></extrude></group>"
+        "</difference></part>");
+    ASSERT_TRUE(er.ok());
+    cadml::engine::WallThicknessOptions opts;
+    opts.hotspot_count = 1;
+    const auto r = cadml::engine::flat_wall_thickness(er.parts[0].mesh, opts);
+    EXPECT_NEAR(r.min_mm, 0.3, 1e-9);
+    ASSERT_EQ(r.hotspots.size(), 1u);
+    EXPECT_GT(r.hotspots[0].xyz[0], 14.99);
+    EXPECT_LT(r.hotspots[0].xyz[0], 15.31);
+
+    opts.max_samples = 10;
+    EXPECT_LE(cadml::engine::flat_wall_thickness(er.parts[0].mesh, opts).samples,
+              10u);
+}
+
+TEST(FlatWallThickness, AnOpenMeshHasRaysThatMeetNothing) {
+    auto er = eval(
+        "version 0.4\n<part name=\"p\"><extrude height=\"10\">"
+        "<rect width=\"10\" height=\"10\"/></extrude></part>");
+    auto mesh = er.parts[0].mesh;
+    mesh.indices.resize(mesh.indices.size() - 3);
+    EXPECT_GT(cadml::engine::flat_wall_thickness(mesh).samples_with_no_hit, 0u);
+    EXPECT_EQ(cadml::engine::flat_wall_thickness(cadml::engine::FlatMesh{}).samples, 0u);
 }
 
 TEST(FlatBounds, ObbDoesNotExceedAabb) {
@@ -407,22 +799,6 @@ TEST(FlatBounds, ObbDoesNotExceedAabb) {
         (b.aabb_max[1] - b.aabb_min[1]) *
         (b.aabb_max[2] - b.aabb_min[2]);
     EXPECT_LE(b.principal_box_volume_mm3, aabb_vol + 1e-6);
-}
-
-TEST(FlatHoles, BodyCircleIsNotAHole) {
-    // First child of <difference> = the body the drill cuts FROM.
-    // The body's circle isn't itself a hole.
-    auto cr = cadml::compile::compile_string(
-        "version 0.1\n<part>"
-        "<difference>"
-        "  <extrude height=\"10\"><circle r=\"5\"/></extrude>"   // body
-        "  <extrude height=\"10\"><circle r=\"1\"/></extrude>"   // drill
-        "</difference>"
-        "</part>");
-    ASSERT_TRUE(cr.ok());
-    auto rep = cadml::engine::flat_holes(cr.document);
-    ASSERT_EQ(rep.entries.size(), 1u);   // only the drill, not the body
-    EXPECT_NEAR(rep.entries[0].diameter_mm, 2.0, 1e-6);
 }
 
 // ───────── Parity coverage ported from the retired cadml::analysis ──────
@@ -470,14 +846,14 @@ TEST(FlatTopology, TopologyUnionGivesTwoElements) {
     int extrudes = 0;
     double per_element_sum = 0;
     for (const auto& e : t.elements) {
-        per_element_sum += e.volume_mm3;
+        per_element_sum += e.surface_area_mm2;
         if (e.tag == "extrude") {
             ++extrudes;
-            EXPECT_NEAR(e.volume_mm3, 125.0, 1e-6);
+            EXPECT_NEAR(e.surface_area_mm2, 150.0, 1e-6);
         }
     }
     EXPECT_EQ(extrudes, 2);
-    EXPECT_NEAR(per_element_sum, t.volume_mm3, 1e-6);
+    EXPECT_NEAR(per_element_sum, t.surface_area_mm2, 1e-6);
 }
 
 TEST(FlatTopology, TopologyElementMapsToSourceNode) {
@@ -576,4 +952,294 @@ TEST(FlatMeasure, MeasureMissingElementErrors) {
     ASSERT_EQ(r.items.size(), 1u);
     EXPECT_FALSE(r.items[0].ok);
     EXPECT_FALSE(r.items[0].error.empty());
+}
+
+// ── Surface distance ─────────────────────────────────────────────────
+
+namespace {
+
+const char* const kTwoPlates =
+    "version 0.1\n"
+    "<part name=\"a\"><extrude height=\"5\">"
+    "<rect x=\"0\" y=\"0\" width=\"10\" height=\"10\"/></extrude></part>"
+    "<part name=\"b\"><extrude height=\"5\">"
+    "<rect x=\"10.5\" y=\"2\" width=\"2\" height=\"2\"/></extrude></part>";
+
+}  // namespace
+
+TEST(FlatMinDistance, MeasuresBetweenSurfacesNotVertices) {
+    // The small box faces the middle of the large one's side: their
+    // nearest corners are 2.06 apart, their faces 0.5.
+    auto er = eval(kTwoPlates);
+    ASSERT_TRUE(er.ok());
+    const auto d = cadml::engine::flat_min_distance(er.parts[0].mesh,
+                                                    er.parts[1].mesh);
+    ASSERT_TRUE(d.has_value());
+    EXPECT_NEAR(d->distance, 0.5, 1e-9);
+    EXPECT_NEAR(d->a.x, 10.0, 1e-9);
+    EXPECT_NEAR(d->b.x, 10.5, 1e-9);
+    EXPECT_GE(d->a.y, 2.0);
+    EXPECT_LE(d->a.y, 4.0);
+}
+
+TEST(FlatMinDistance, NothingBeyondTheLimitOrForAnEmptyMesh) {
+    auto er = eval(kTwoPlates);
+    ASSERT_TRUE(er.ok());
+    const auto& a = er.parts[0].mesh;
+    const auto& b = er.parts[1].mesh;
+    EXPECT_FALSE(cadml::engine::flat_min_distance(a, b, 0.4).has_value());
+    EXPECT_TRUE(cadml::engine::flat_min_distance(a, b, 0.6).has_value());
+    EXPECT_FALSE(cadml::engine::flat_min_distance(a, {}).has_value());
+}
+
+TEST(FlatMinDistance, CrossingSurfacesAreZeroApart) {
+    // A thin rod through the middle of a plate: no vertex of either is
+    // near the other.
+    auto er = eval(
+        "version 0.1\n"
+        "<part name=\"plate\"><extrude height=\"1\">"
+        "<rect x=\"0\" y=\"0\" width=\"10\" height=\"10\"/></extrude></part>"
+        "<part name=\"rod\"><group transform=\"translate(5, 5, -5)\">"
+        "<extrude height=\"11\"><rect x=\"0\" y=\"0\" width=\"0.1\" height=\"0.1\"/>"
+        "</extrude></group></part>");
+    ASSERT_TRUE(er.ok());
+    const auto d = cadml::engine::flat_min_distance(er.parts[0].mesh,
+                                                    er.parts[1].mesh);
+    ASSERT_TRUE(d.has_value());
+    EXPECT_EQ(d->distance, 0.0);
+}
+
+TEST(FlatMeasure, MinDistanceJoinsElementsOfDifferentParts) {
+    auto cr = compile_string(kTwoPlates);
+    ASSERT_TRUE(cr.ok());
+    auto er = evaluate_flat(cr.document);
+    ASSERT_TRUE(er.ok());
+    const auto mesh = cadml::engine::merged_mesh(er.parts);
+    const auto t = flat_topology(mesh, cr.document);
+    ASSERT_EQ(t.elements.size(), 2u);
+
+    const auto a = t.elements[0].node_id, b = t.elements[1].node_id;
+    // Looking in one part only, the other element is not there.
+    const auto alone = flat_measure(er.parts[0].mesh,
+                                    {{ MeasureKind::DistanceMin, a, b }});
+    EXPECT_FALSE(alone.items[0].ok);
+
+    const auto r = flat_measure(mesh, {{ MeasureKind::DistanceMin, a, b }});
+    ASSERT_TRUE(r.items[0].ok) << r.items[0].error;
+    EXPECT_NEAR(r.items[0].distance, 0.5, 1e-9);
+    EXPECT_NEAR(std::fabs(r.items[0].closest_a[0] - r.items[0].closest_b[0]),
+                0.5, 1e-9);
+}
+
+// ── Closure, orientation, pieces ─────────────────────────────────────
+
+TEST(FlatAdjacency, CubeIsOneClosedBody) {
+    auto er = eval(
+        "version 0.1\n<part><extrude height=\"10\">"
+        "<rect x=\"0\" y=\"0\" width=\"10\" height=\"10\"/></extrude></part>");
+    ASSERT_TRUE(er.ok());
+    const auto t = cadml::engine::flat_topology_adjacency(er.parts[0].mesh);
+    EXPECT_TRUE(t.watertight);
+    EXPECT_EQ(t.body_count, 1u);
+    EXPECT_EQ(t.boundary_edges, 0u);
+    EXPECT_NEAR(t.volume, 1000.0, 1e-9);
+    EXPECT_EQ(t.genus_estimate, 0);
+    EXPECT_TRUE(flat_mass_properties(er.parts[0].mesh).is_watertight);
+}
+
+TEST(FlatAdjacency, MissingTriangleIsNotWatertight) {
+    auto er = eval(
+        "version 0.1\n<part><extrude height=\"10\">"
+        "<rect x=\"0\" y=\"0\" width=\"10\" height=\"10\"/></extrude></part>");
+    ASSERT_TRUE(er.ok());
+    auto mesh = er.parts[0].mesh;
+    mesh.indices.resize(mesh.indices.size() - 3);
+    const auto t = cadml::engine::flat_topology_adjacency(mesh);
+    EXPECT_FALSE(t.watertight);
+    EXPECT_EQ(t.boundary_edges, 3u);
+    EXPECT_EQ(t.body_count, 0u);
+    EXPECT_FALSE(flat_mass_properties(mesh).is_watertight);
+}
+
+TEST(FlatAdjacency, InsideOutCubeHasNegativeVolumeAndNoBody) {
+    auto er = eval(
+        "version 0.1\n<part><extrude height=\"10\">"
+        "<rect x=\"0\" y=\"0\" width=\"10\" height=\"10\"/></extrude></part>");
+    ASSERT_TRUE(er.ok());
+    auto mesh = er.parts[0].mesh;
+    for (std::size_t i = 0; i + 2 < mesh.indices.size(); i += 3) {
+        std::swap(mesh.indices[i], mesh.indices[i + 1]);
+    }
+    const auto t = cadml::engine::flat_topology_adjacency(mesh);
+    EXPECT_TRUE(t.watertight);
+    EXPECT_NEAR(t.volume, -1000.0, 1e-9);
+    EXPECT_EQ(t.body_count, 0u);
+    EXPECT_FALSE(flat_mass_properties(mesh).is_watertight);
+}
+
+TEST(FlatAdjacency, OneFlippedTriangleIsNotWatertight) {
+    auto er = eval(
+        "version 0.1\n<part><extrude height=\"10\">"
+        "<rect x=\"0\" y=\"0\" width=\"10\" height=\"10\"/></extrude></part>");
+    ASSERT_TRUE(er.ok());
+    auto mesh = er.parts[0].mesh;
+    std::swap(mesh.indices[0], mesh.indices[1]);
+    EXPECT_FALSE(cadml::engine::flat_topology_adjacency(mesh).watertight);
+}
+
+TEST(FlatAdjacency, LoosePiecesAreCountedAndACavityIsNotOne) {
+    auto loose = eval(
+        "version 0.1\n<part><union>"
+        "<extrude height=\"5\"><rect x=\"0\" y=\"0\" width=\"5\" height=\"5\"/></extrude>"
+        "<group transform=\"translate(10, 0, 0)\">"
+        "<extrude height=\"5\"><rect x=\"0\" y=\"0\" width=\"5\" height=\"5\"/></extrude>"
+        "</group></union></part>");
+    ASSERT_TRUE(loose.ok());
+    EXPECT_EQ(cadml::engine::flat_topology_adjacency(loose.parts[0].mesh)
+                  .body_count, 2u);
+
+    auto hollow = eval(
+        "version 0.1\n<part><difference>"
+        "<extrude height=\"20\"><rect x=\"0\" y=\"0\" width=\"20\" height=\"20\"/></extrude>"
+        "<group transform=\"translate(2, 2, 2)\">"
+        "<extrude height=\"16\"><rect x=\"0\" y=\"0\" width=\"16\" height=\"16\"/></extrude>"
+        "</group></difference></part>");
+    ASSERT_TRUE(hollow.ok());
+    const auto t = cadml::engine::flat_topology_adjacency(hollow.parts[0].mesh);
+    EXPECT_TRUE(t.watertight);
+    EXPECT_EQ(t.shell_count, 2u);
+    EXPECT_EQ(t.body_count, 1u);
+}
+
+// A cylinder that stands on the wide end of a cone, face on face. `turn` is
+// put on each of them.
+std::string cylinder_on_cone(const std::string& turn) {
+    const std::string group = "<group transform=\"" + turn;
+    return "version 0.4\n<part name=\"p\">" + group +
+        " translate(0, 0, 1.5)\"><extrude height=\"10\"><circle r=\"4\"/>"
+        "</extrude></group>" + group +
+        "\"><revolve axis=\"z\"><path d=\"M 0,0 L 0.5,0 4,1.5 0,1.5 Z\"/>"
+        "</revolve></group></part>";
+}
+
+TEST(FlatAdjacency, SolidsThatMeetFaceToFaceJoin) {
+    // The revolve once turned its flat top a rounding error out of level.
+    for (const std::string turn :
+         { "translate(0, 0, 0)", "translate(50, 20, -30)" }) {
+        const auto r = eval(cylinder_on_cone(turn));
+        ASSERT_TRUE(r.ok());
+        const auto t = cadml::engine::flat_topology_adjacency(r.parts[0].mesh);
+        EXPECT_EQ(t.non_manifold_edges, 0u) << turn;
+        EXPECT_FALSE(t.sheet_at) << turn;
+        EXPECT_EQ(t.body_count, 1u) << turn;
+    }
+}
+
+TEST(FlatAdjacency, ASheetOfNoThicknessIsNoBody) {
+    // On a slant the two faces are not in one plane to the last bit.
+    for (const std::string move : { "", "translate(50, 20, -30) " }) {
+        const auto r = eval(cylinder_on_cone(move + "rotate(30, 1, 2, 0.5)"));
+        ASSERT_TRUE(r.ok());
+        const auto t = cadml::engine::flat_topology_adjacency(r.parts[0].mesh);
+        EXPECT_TRUE(t.watertight) << move;
+        EXPECT_TRUE(t.sheet_at) << move;
+        EXPECT_LE(t.body_count, 1u) << move;
+    }
+}
+
+TEST(FlatAdjacency, PiecesThatMeetOnlyAlongAnEdgeAreLoose) {
+    auto r = eval(
+        "version 0.4\n<part name=\"p\">"
+        "<extrude height=\"5\"><rect x=\"0\" y=\"0\" width=\"5\" height=\"5\"/></extrude>"
+        "<extrude height=\"5\"><rect x=\"5\" y=\"5\" width=\"5\" height=\"5\"/></extrude>"
+        "</part>");
+    ASSERT_TRUE(r.ok());
+    const auto t = cadml::engine::flat_topology_adjacency(r.parts[0].mesh);
+    EXPECT_TRUE(t.watertight);
+    EXPECT_FALSE(t.sheet_at);
+    EXPECT_EQ(t.body_count, 2u);
+    EXPECT_NEAR(t.volume, 250.0, 1e-9);
+    EXPECT_NEAR(t.area, 300.0, 1e-9);
+}
+
+// ── Cross-section ────────────────────────────────────────────────────
+
+namespace {
+
+const char* const kDrilledPlate =
+    "version 0.1\n<part><difference>"
+    "<extrude height=\"4\"><rect x=\"0\" y=\"0\" width=\"20\" height=\"10\"/></extrude>"
+    "<group transform=\"translate(5, 5, -1)\">"
+    "<extrude height=\"6\"><rect x=\"-1\" y=\"-1\" width=\"2\" height=\"2\"/></extrude>"
+    "</group></difference></part>";
+
+}  // namespace
+
+TEST(FlatSection, PlanViewShowsTheOutlineAndTheHole) {
+    auto er = eval(kDrilledPlate);
+    ASSERT_TRUE(er.ok());
+    const auto s = cadml::engine::flat_section(er.parts[0].mesh, "xy", 2);
+    ASSERT_TRUE(s.ok()) << s.error;
+    ASSERT_EQ(s.outlines.size(), 2u);
+    double outer = 0, hole = 0;
+    for (const auto& o : s.outlines) (o.area > 0 ? outer : hole) += o.area;
+    EXPECT_NEAR(outer, 200.0, 1e-9);
+    EXPECT_NEAR(hole, -4.0, 1e-9);
+    for (const auto& o : s.outlines) {
+        if (o.area < 0) continue;
+        EXPECT_NEAR(o.min[0], 0.0, 1e-9);
+        EXPECT_NEAR(o.max[0], 20.0, 1e-9);
+        EXPECT_NEAR(o.max[1], 10.0, 1e-9);
+    }
+}
+
+TEST(FlatSection, OnlyCornersArePoints) {
+    auto er = eval("version 0.4\n<part name=\"p\"><extrude height=\"10\">"
+                   "<circle r=\"5\" segments=\"6\"/></extrude>"
+                   "<group transform=\"translate(20, 0, 0)\"><extrude height=\"10\">"
+                   "<circle r=\"5\" segments=\"4096\"/></extrude></group></part>");
+    ASSERT_TRUE(er.ok());
+    const auto s = cadml::engine::flat_section(er.parts[0].mesh, "xy", 4);
+    ASSERT_EQ(s.outlines.size(), 2u);
+    EXPECT_EQ(std::min(s.outlines[0].points.size(), s.outlines[1].points.size()), 6u);
+    EXPECT_EQ(std::max(s.outlines[0].points.size(), s.outlines[1].points.size()), 4096u);
+}
+
+TEST(FlatSection, SidePlanesDrawTheirTwoAxes) {
+    auto er = eval(kDrilledPlate);
+    ASSERT_TRUE(er.ok());
+    // At y = 5 the cut passes through the hole: two pieces of plate, x by z.
+    const auto xz = cadml::engine::flat_section(er.parts[0].mesh, "xz", 5);
+    ASSERT_TRUE(xz.ok());
+    ASSERT_EQ(xz.outlines.size(), 2u);
+    double area = 0, x_max = 0, z_max = 0;
+    for (const auto& o : xz.outlines) {
+        EXPECT_GT(o.area, 0);
+        area += o.area;
+        x_max = std::max(x_max, o.max[0]);
+        z_max = std::max(z_max, o.max[1]);
+    }
+    EXPECT_NEAR(area, (20 - 2) * 4.0, 1e-9);
+    EXPECT_NEAR(x_max, 20.0, 1e-9);
+    EXPECT_NEAR(z_max, 4.0, 1e-9);
+
+    // At x = 15 the plate is whole: y by z.
+    const auto yz = cadml::engine::flat_section(er.parts[0].mesh, "yz", 15);
+    ASSERT_TRUE(yz.ok());
+    ASSERT_EQ(yz.outlines.size(), 1u);
+    EXPECT_NEAR(yz.outlines[0].area, 40.0, 1e-9);
+    EXPECT_NEAR(yz.outlines[0].max[0], 10.0, 1e-9);
+    EXPECT_NEAR(yz.outlines[0].max[1], 4.0, 1e-9);
+}
+
+TEST(FlatSection, MissesAndMistakes) {
+    auto er = eval(kDrilledPlate);
+    ASSERT_TRUE(er.ok());
+    const auto& mesh = er.parts[0].mesh;
+    EXPECT_TRUE(cadml::engine::flat_section(mesh, "xy", 50).outlines.empty());
+    EXPECT_FALSE(cadml::engine::flat_section(mesh, "zz", 1).ok());
+
+    auto open = mesh;
+    open.indices.resize(open.indices.size() - 3);
+    EXPECT_FALSE(cadml::engine::flat_section(open, "xy", 2).ok());
 }

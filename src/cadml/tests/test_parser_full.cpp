@@ -316,3 +316,97 @@ TEST(ParserFull, HighestSourceIdIsAccepted) {
     ASSERT_EQ(r.document.source_files.size(), 65536u);
     EXPECT_EQ(r.document.source_files[65535].path, "x");
 }
+
+// ─── What only the compiler may write ───────────────────────────────
+
+TEST(ParseCompiled, TheMarkerMakesSourcesAndSrcBelieved) {
+    const std::string body =
+        "<sources><source id=\"0\" path=\"a.cadml\" hash=\"abc\"/></sources>\n"
+        "<part name=\"p\" src=\"0:9:2\"/>\n";
+
+    const auto compiled = parse("version 0.4\ncompiled\n" + body);
+    ASSERT_TRUE(compiled.ok()) << compiled.errors[0].message;
+    EXPECT_TRUE(compiled.document.meta.compiled);
+    ASSERT_EQ(compiled.document.source_files.size(), 1u);
+    EXPECT_EQ(compiled.document.source_files[0].hash, "abc");
+
+    // The same text without the marker states its own hashes and
+    // positions: refused.
+    const auto authored = parse("version 0.4\n" + body);
+    EXPECT_FALSE(authored.document.meta.compiled);
+    ASSERT_EQ(authored.errors.size(), 2u);
+    EXPECT_NE(authored.errors[0].message.find("`src` is written by the compiler"),
+              std::string::npos);
+    EXPECT_NE(authored.errors[1].message.find("<sources> is written by the compiler"),
+              std::string::npos);
+    EXPECT_TRUE(authored.document.source_files.empty());
+
+    // 0.3 had no marker: there the table is the mark.
+    const auto v03 = parse("version 0.3\n" + body);
+    ASSERT_TRUE(v03.ok());
+    EXPECT_TRUE(v03.document.meta.compiled);
+    EXPECT_EQ(v03.document.source_files.size(), 1u);
+    EXPECT_FALSE(parse("version 0.3\n<part name=\"p\"/>").document.meta.compiled);
+}
+
+TEST(ParseChecks, AControlCharacterInTheFileIsReportedWhereItIs) {
+    const std::string source =
+        "version 0.4\ndescription \"a\x1b[2Jb\"\n<part name=\"p\"/>\n";
+    const auto now = parse(source);
+    ASSERT_EQ(now.errors.size(), 1u);
+    EXPECT_EQ(now.errors[0].message,
+              "the file holds a control character or a byte that is not UTF-8;"
+              " remove it");
+    EXPECT_EQ(now.errors[0].source.line, 2u);
+    EXPECT_EQ(now.errors[0].source.column, 15u);
+
+    std::string older_source = source;
+    older_source.replace(8, 3, "0.3");
+    const auto older = parse(older_source);
+    ASSERT_TRUE(older.ok());
+    EXPECT_EQ(older.warnings.size(), 1u);
+    EXPECT_EQ(older.document.meta.description, "a [2Jb");
+}
+
+TEST(ParseChecks, AParamLineBelowAnXmlCommentIsNotSilentlyDropped) {
+    const auto r = parse(
+        "version 0.4\n<!-- sizes -->\nparam w = 4\n"
+        "<part name=\"p\"><extrude height=\"{w}\"><circle r=\"1\"/></extrude></part>\n");
+    ASSERT_EQ(r.errors.size(), 1u);
+    EXPECT_NE(r.errors[0].message.find("`param w = 4` is below the first `<`"),
+              std::string::npos);
+    EXPECT_EQ(r.errors[0].source.line, 3u);
+}
+
+TEST(ParseChecks, FrontmatterParamsCountAsDeclaredInTheBody) {
+    const auto r = parse(
+        "version 0.4\nparam w = 4\nparam wall-t = 1\n"
+        "<part name=\"p\"><extrude height=\"{w-wall-t}\">"
+        "<circle r=\"{w - wall-t}\"/></extrude></part>\n");
+    ASSERT_EQ(r.errors.size(), 1u);
+    EXPECT_NE(r.errors[0].message.find("`w-wall-t` is read as one name"),
+              std::string::npos);
+    EXPECT_NE(r.errors[0].message.find("`w - wall-t`"), std::string::npos);
+}
+
+TEST(ParserFull, CompiledTextIsJudgedByTheVersionOfEachSource) {
+    // `bogus` is an unknown attribute: an error from 0.4, a warning in
+    // what came from the 0.3 file.
+    const auto text = [](const char* src) {
+        return std::string(
+            "version 0.4\ncompiled\n"
+            "<sources><source id=\"0\" path=\"a.cadml\"/>"
+            "<source id=\"1\" path=\"b.cadml\" version=\"0.3.0\"/></sources>\n"
+            "<part name=\"p\" src=\"0:3:1\"><extrude height=\"1\" bogus=\"2\""
+            " src=\"") + src + "\"><circle r=\"1\" src=\"0:4:1\"/></extrude></part>";
+    };
+    const auto older = parse(text("1:5:1"));
+    EXPECT_TRUE(older.ok());
+    EXPECT_EQ(older.warnings.size(), 1u);
+    ASSERT_EQ(older.document.source_files.size(), 2u);
+    EXPECT_EQ(older.document.source_files[1].version, "0.3.0");
+    EXPECT_TRUE(older.document.source_files[0].version.empty());
+
+    const auto now = parse(text("0:5:1"));
+    EXPECT_EQ(now.errors.size(), 1u);
+}

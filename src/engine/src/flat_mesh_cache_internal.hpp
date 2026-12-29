@@ -12,6 +12,9 @@ namespace cadml::engine {
 
 class FlatMeshCacheAccess {
 public:
+    // Empty the cache unless `doc` is the document it was last used for.
+    static void begin(FlatMeshCache& cache, const Document& doc);
+
     // Returns a pointer to the cached mesh, or nullptr on miss. Each
     // call updates the hit/miss counters.
     static const FlatMesh* lookup(
