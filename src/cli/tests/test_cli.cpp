@@ -539,9 +539,9 @@ TEST_F(Lsp, FollowsImportsBesideTheDocument) {
 
 TEST_F(Lsp, SaysTheCategoryOnce) {
     const auto r = talk(did("didOpen", uri("a.cadml"),
-        "version 0.4\nimport \"/elsewhere/b.cadml\"\n"
+        "version 0.4\nimport \"../b.cadml\"\n"
         "<part name=\"p\"><b/></part>\n"));
-    EXPECT_TRUE(r.has("import: absolute paths")) << r.out;
+    EXPECT_TRUE(r.has("import: `../b.cadml` resolves outside")) << r.out;
     EXPECT_FALSE(r.has("import: import:")) << r.out;
 }
 
