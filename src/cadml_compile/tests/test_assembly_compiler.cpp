@@ -2,6 +2,7 @@
 // Copyright 2026 miosal@cadml.org
 
 #include <cadml/compile/bundler.hpp>
+#include <cadml/serializer.hpp>
 
 #include <gtest/gtest.h>
 
@@ -406,6 +407,71 @@ TEST(AssemblyCompiler, InconsistentCycleEmitsOverConstraintWarning) {
     }
     EXPECT_TRUE(found)
         << "redundant inconsistent connect should warn about over-constraint";
+}
+
+namespace {
+
+// Two blocks mated face to face, and once more by ports that disagree
+// or, with `foot`, agree.
+CompileResult two_mates(const std::string& version, const std::string& second,
+                        const std::string& up = "+x") {
+    return cs("version " + version + "\nunits mm\n"
+        "<def name=\"block\"><extrude height=\"3\"><rect width=\"10\" height=\"10\"/>"
+        "</extrude>"
+        "<port name=\"top\" position=\"0 0 3\" normal=\"+z\" up=\"" + up + "\"/>"
+        "<port name=\"foot\" position=\"0 0 0\" normal=\"-z\" up=\"+x\"/>"
+        "<port name=\"side\" position=\"5 0 1\" normal=\"+x\" up=\"+z\"/></def>"
+        "<assembly name=\"a\"><block id=\"b1\"/>"
+        "<block id=\"b2\" at=\"b1.top\" port=\"foot\"/>" + second +
+        "</assembly>");
+}
+
+bool names(const std::vector<CompileError>& list, std::string_view text) {
+    for (const auto& e : list) {
+        if (e.message.find(text) != std::string::npos) return true;
+    }
+    return false;
+}
+
+}  // namespace
+
+TEST(AssemblyCompiler, MatesThatDisagreeAreAnErrorFrom04) {
+    const std::string text = "remove one of the mates, or correct the ports";
+    const std::string bad = "<connect a=\"b1.side\" b=\"b2.foot\"/>";
+    const auto now = two_mates("0.4", bad);
+    EXPECT_FALSE(now.ok());
+    EXPECT_TRUE(names(now.errors, text));
+    const auto old = two_mates("0.3", bad);
+    EXPECT_TRUE(old.ok());
+    EXPECT_TRUE(names(old.warnings, text));
+    EXPECT_TRUE(two_mates("0.4", "<connect a=\"b1.top\" b=\"b2.foot\"/>").ok());
+}
+
+TEST(AssemblyCompiler, AnUpThatSaysNoTurnIsReportedAndReplaced) {
+    const std::string text = "port `top`: `up` is 0 0 0 or runs along `normal`";
+    const auto placed = [](const CompileResult& r) {
+        std::vector<std::string> out;
+        const std::string text = serialize(r.document);
+        const std::string mark = "transform=\"";
+        for (auto at = text.find(mark); at != std::string::npos;
+             at = text.find(mark, at + 1)) {
+            const auto from = at + mark.size();
+            out.push_back(text.substr(from, text.find('"', from) - from));
+        }
+        return out;
+    };
+    const auto derived = two_mates("0.3", "", "0 1 0");
+    ASSERT_TRUE(derived.ok());
+    for (const char* up : { "+z", "-z", "0 0 0", "0 0 {1 + 1}" }) {
+        EXPECT_TRUE(names(two_mates("0.4", "", up).errors, text)) << up;
+        const auto old = two_mates("0.3", "", up);
+        EXPECT_TRUE(old.ok()) << up;
+        EXPECT_TRUE(names(old.warnings, text)) << up;
+        EXPECT_FALSE(placed(old).empty());
+        EXPECT_EQ(placed(old), placed(derived)) << up;
+    }
+    // A slanted one is laid into the face.
+    EXPECT_TRUE(two_mates("0.4", "", "1 0 1").ok());
 }
 
 TEST(AssemblyCompiler, ConsistentCycleHasNoOverConstraintWarning) {

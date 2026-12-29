@@ -29,7 +29,8 @@ every version.
 - **Assemblies.** A mated part is turned as well as moved. `up` on a port
   is optional. A mating instance may stand beside the one it mates to
   (`at="plate.top"`). Loops and placed groups may hold instances.
-  Imported assemblies keep their mates.
+  Imported assemblies keep their mates. Mates that contradict each other
+  and an `up` along the port's normal are errors.
 - **Units across files.** A part from a file with other `units` is
   scaled to the importing file's units.
 - **Each file by its own version.** An older file imported into a 0.4
@@ -58,7 +59,8 @@ every version.
 - `cadmlholes` reads the holes off the finished mesh, once for each wall
   they go through, with the depth of material along the axis. Before, it
   listed the cutters, so it missed holes cut by defs and patterns and
-  counted cutters that cut nothing.
+  counted cutters that cut nothing. Round holes drawn as an inner outline
+  of a `<path>` are not listed.
 - `cadmldiff` calls a part equal only if it is the same solid in the
   same place. `--rel-tol` now defaults to 1e-6 and `--com-tol` is gone.
 - `cadmlwalls` measures square to each face, says where the thinnest

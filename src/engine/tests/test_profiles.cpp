@@ -152,6 +152,30 @@ TEST(Subpaths, OutlinesThatCrossAtCornersAreReported) {
     }
 }
 
+TEST(Subpaths, TheSameOutlineTwiceIsReported) {
+    const std::string text = "extrude: two outlines of its <path> are the same";
+    expect_reported(extruded(kSquare + " " + kSquare), text);
+    // From another corner and the other way round, with a hole in it.
+    expect_reported(extruded(kSquare + " M 3 3 L 7 3 L 7 7 L 3 7 Z"
+                             " M 10 10 L 10 0 L 0 0 L 0 10 Z"), text);
+}
+
+TEST(Subpaths, AnIslandInAHoleWithAlmostNoHeightIsAnEmptyPart) {
+    const std::string d = kSquare + " M 2 2 L 8 2 L 8 8 L 2 8 Z"
+                          " M 4 4 L 6 4 L 6 6 L 4 6 Z";
+    for (const char* height : { "0.000000000001", "1e-13", "1e-300" }) {
+        expect_reported("<extrude height=\"{" + std::string(height) + "}\"><path d=\"" + d +
+                        "\"/></extrude>", "part `p` is empty");
+    }
+    // Beside a solid that is not flat, only that one is left.
+    const std::string flat = "<extrude height=\"{1e-13}\"><path d=\"" + d +
+                             "\"/></extrude>";
+    const auto r = eval_part("<union><extrude height=\"2\"><rect width=\"3\""
+                             " height=\"4\"/></extrude>" + flat + "</union>");
+    ASSERT_EQ(r.parts.size(), 1u);
+    EXPECT_NEAR(volume(r.parts[0].mesh), 24, 1e-6);
+}
+
 TEST(Subpaths, OutlinesMayTouchThemselvesAndEachOther) {
     const struct { std::string d; double area; } drawn[] = {
         // A hole joined to the outside by a seam drawn both ways.
@@ -161,8 +185,6 @@ TEST(Subpaths, OutlinesMayTouchThemselvesAndEachOther) {
         // A diamond in the square, corners on its edges, far from the origin.
         { "M 1000,1000 h 10 v 10 h -10 Z"
           " M 1005,1000 L 1010,1005 1005,1010 1000,1005 Z", 50 },
-        // The same outline twice.
-        { kSquare + " " + kSquare, 100 },
     };
     for (const auto& [d, area] : drawn) {
         const auto path = tessellate_path(d);

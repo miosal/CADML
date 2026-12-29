@@ -21,6 +21,7 @@
 #include <map>
 #include <new>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <unordered_set>
@@ -422,6 +423,8 @@ detail::BoolResult join_solids(std::vector<FlatMesh> solids,
 {
     detail::BoolResult out;
     out.ok = true;
+    std::erase_if(solids, [](const FlatMesh& m) { return m.vertices.empty(); });
+    if (solids.empty()) return out;
     if (solids.size() == 1) {
         out.mesh = std::move(solids.front());
         return out;
@@ -1199,6 +1202,25 @@ FlatMesh merged(std::vector<FlatMesh> solids)
     return out;
 }
 
+// Whether two outlines have the same edges, wherever and whichever way
+// round they are drawn.
+bool has_equal_outlines(const Profile& profile)
+{
+    using Point = std::pair<double, double>;
+    std::set<std::vector<std::pair<Point, Point>>> seen;
+    for (const auto& outline : profile) {
+        const auto& p = outline.points;
+        std::vector<std::pair<Point, Point>> edges;
+        for (std::size_t i = 0; i < p.size(); ++i) {
+            const Vec2 q = p[(i + 1) % p.size()];
+            edges.push_back(std::minmax(Point{ p[i].x, p[i].y }, Point{ q.x, q.y }));
+        }
+        std::sort(edges.begin(), edges.end());
+        if (!seen.insert(std::move(edges)).second) return true;
+    }
+    return false;
+}
+
 // Builds one 3D element from `solids`, which are the solids its children
 // made (none for an element that takes outlines). It never evaluates a
 // child itself: see eval_3d.
@@ -1232,6 +1254,11 @@ CADML_NOINLINE FlatMesh build_3d(const Document& doc, const Node& n,
             warn_if_cw(profile.front(), op);
             return make(profile.front());
         }
+        if (profile.size() > 1 && has_equal_outlines(profile)) {
+            warnings.push_back({ std::string(op) + ": two outlines of its"
+                " <path> are the same, so neither is a hole in the other;"
+                " remove one", n.source });
+        }
         const auto depths = detail::nesting_depths(profile);
         const int deepest = *std::max_element(depths.begin(), depths.end());
         FlatMesh solid;
@@ -1256,6 +1283,9 @@ CADML_NOINLINE FlatMesh build_3d(const Document& doc, const Node& n,
                 return {};
             }
             solid = std::move(joined.mesh);
+            // A solid too flat for the kernel. What stands in its holes
+            // is as flat, and the part is reported as empty.
+            if (solid.vertices.empty()) return {};
         }
         return solid;
     };

@@ -748,6 +748,32 @@ TEST(BodyChecks, AParamElementSaysValueWhenDefaultIsWritten) {
     EXPECT_EQ(r.errors[1].message, "<param> needs `value`");
 }
 
+TEST(BodyChecks, APatternNamesTheAttributeItsTypeDoesNotRead) {
+    const auto pattern = [](const std::string& attributes) {
+        return "<part name=\"p\"><pattern count=\"3\" " + attributes + ">"
+               "<extrude height=\"1\"><circle r=\"1\"/></extrude></pattern></part>";
+    };
+    EXPECT_TRUE(has(complaint(pattern("type=\"circular\" spacing=\"5\"")),
+                    "<pattern type=\"circular\"> does not read `spacing`"));
+    EXPECT_TRUE(has(complaint(pattern("type=\"linear\" spacing=\"5\" angle=\"90\"")),
+                    "<pattern type=\"linear\"> does not read `angle`"));
+    EXPECT_TRUE(parse_body_str(pattern("type=\"circular\" angle=\"90\"")).ok());
+    EXPECT_TRUE(parse_body_str(pattern("type=\"linear\" spacing=\"5\"")).ok());
+}
+
+TEST(BodyChecks, ACutNeedsATypeOrACutter) {
+    const std::string box =
+        "<extrude height=\"5\"><rect width=\"4\" height=\"4\"/></extrude>";
+    const auto cut = [&](const std::string& attributes, const std::string& more) {
+        return "<part name=\"p\"><cut face=\"end\" " + attributes + ">" + box +
+               more + "</cut></part>";
+    };
+    EXPECT_TRUE(has(complaint(cut("", "")), "<cut> cuts nothing; give it `type`"));
+    EXPECT_TRUE(has(complaint(cut("angle=\"30\"", "")), "<cut> cuts nothing"));
+    EXPECT_TRUE(parse_body_str(cut("type=\"miter\" angle=\"30\"", "")).ok());
+    EXPECT_TRUE(parse_body_str(cut("", box)).ok());
+}
+
 TEST(BodyChecks, BooleansAreTrueOrFalse) {
     EXPECT_TRUE(has(complaint(
         R"(<part name="p"><extrude height="1" symmetric="yes"><circle r="1"/></extrude></part>)"),

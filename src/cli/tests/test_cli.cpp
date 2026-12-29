@@ -537,6 +537,14 @@ TEST_F(Lsp, FollowsImportsBesideTheDocument) {
     EXPECT_TRUE(r.has("in inner.cadml:2:")) << r.out;
 }
 
+TEST_F(Lsp, SaysTheCategoryOnce) {
+    const auto r = talk(did("didOpen", uri("a.cadml"),
+        "version 0.4\nimport \"/elsewhere/b.cadml\"\n"
+        "<part name=\"p\"><b/></part>\n"));
+    EXPECT_TRUE(r.has("import: absolute paths")) << r.out;
+    EXPECT_FALSE(r.has("import: import:")) << r.out;
+}
+
 TEST_F(Lsp, ADocumentWithANulIsReadToItsEnd) {
     const auto r = talk(did("didOpen", uri("a.cadml"),
         std::string("version 0.4\n<part name=\"p\">") + '\0' + "<nonsense/></part>\n"));

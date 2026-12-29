@@ -77,7 +77,7 @@ one you meant: look at the volume and a section as well.
   `closed` when it has no mouth left. The depth is the cylinder's length in the material,
   without a countersink, and `mouth at` is the middle of its open end.
   Only holes cut by an extruded `<circle>` are listed, not circles drawn
-  into a profile, revolved bores or notches of less than half a turn. A
+  into a profile, inner outlines of a `<path>`, revolved bores or notches of less than half a turn. A
   `<circle segments="6">` is listed as a round hole of its corner
   diameter. A warning counts the cuts by a `<circle>` that are not
   round, such as one under `scale(2, 1, 1)`.
@@ -124,7 +124,8 @@ ISSUES - 0 error(s), 0 warning(s), 0 interference report(s), 1 gap report(s), 2 
 ```
 
 A level cut at z = 10 shows the block's 10.2 mm square hole and the peg
-in it. Without `--text` the same command writes an SVG.
+in it. Without `--text` the same command writes an SVG. A plane that lies
+in the top face of a part shows nothing of it: cut a little below.
 
 ```
 $ cadmlsection peg-in-hole.cadml --plane xy --at 10 --text

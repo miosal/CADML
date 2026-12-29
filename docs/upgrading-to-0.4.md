@@ -50,6 +50,9 @@ These were mistakes in the engine and are corrected for every version:
 | A file with only `<def>`s, without a `<part>` or `<assembly>`, compiled to nothing | It is an error |
 | A `<loft>` section drawn clockwise was twisted against the others | Its points are paired from the same start |
 | A `<sweep>` whose taper carries it through the axis was built, crossing itself | It is reported and not built |
+| A `<sweep>` whose profile is wider than the helix radius was built, crossing itself | It is reported and not built |
+| A `<path>` that did not begin with `M` started at the origin | It is reported and not drawn |
+| A `<port up>` of `0 0 0` or along the normal was accepted | It is reported, and the derived `up` is used |
 | The size of a solid was not limited | 2 000 000 triangles, 30 000 points to a `<path>`, and the other limits of [language.md §16](spec/language.md#16-limits) |
 | Tools printed `warning: ...` | `file:line:column: warning[category]: ...`; exit code 1 for a design with errors, 2 for wrong use of the tool |
 
@@ -99,6 +102,11 @@ in.
 | `` chamfer: `angle="30"` is not supported `` | `angle="30"` | remove `angle`; the bevel is at 45 degrees |
 | `` fillet: `radius="3"` is too large for this shape `` | cuts that crossed on a narrow face | a smaller size |
 | `path: an outline crosses itself or another outline` | outlines that 0.3 ran together | split them into shapes and `<union>` them |
+| `two outlines of its <path> are the same` | an outline drawn twice | remove one |
+| `` <connect ...> closes a cycle whose closing transform disagrees `` | two mates that ask for different places | remove one, or correct the ports |
+| `` port `foot`: `up` is 0 0 0 or runs along `normal` `` | `normal="+z" up="+z"` | `normal="+z" up="+x"`, or no `up` |
+| `` <pattern type="circular"> does not read `spacing` `` (for `linear`: `angle`) | an attribute of the other type | remove it |
+| `<cut> cuts nothing` | a `<cut>` of one child without `type` | `type="miter" angle="30"`, or remove the `<cut>` |
 | `path: an outline does not end with Z` | `d="M 0,0 L 10,0 10,10"` | `d="M 0,0 L 10,0 10,10 Z"` |
 | `` revolve: `angle="720"` is more than a full turn `` | an angle over 360 | `angle="360"` |
 | `sweep: the profile is as tall as pitch` | turns that lie flat on each other | a slightly smaller profile, or a larger `pitch` |

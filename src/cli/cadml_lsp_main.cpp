@@ -492,7 +492,10 @@ private:
                 ++left_out;
                 return;
             }
-            std::string text = std::string(category) + ": " + message;
+            // Some messages begin with their category.
+            std::string text = std::string(category) + ": ";
+            if (message.starts_with(text)) text.clear();
+            text += message;
             if (at.valid() && at.file != 0) {
                 const std::string file = at.file < doc.source_files.size()
                     ? doc.source_files[at.file].path : "an imported file";

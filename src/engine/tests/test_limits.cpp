@@ -16,8 +16,13 @@
 
 #include <atomic>
 #include <cstring>
+#include <functional>
 #include <string>
 #include <utility>
+
+#if !defined(_WIN32)
+#include <pthread.h>
+#endif
 
 using namespace cadml;
 using cadml::engine::evaluate_flat;
@@ -130,8 +135,29 @@ TEST(Limits, EveryBooleanMakesASolid) {
     expect_contains(limit_error(body), "more than 2000000 triangles");
 }
 
+// Runs `work` in a thread with 512 KB of stack, or where it is called on
+// Windows, whose programs have 1 MB.
+void on_a_small_stack(const std::function<void()>& work) {
+#if defined(_WIN32)
+    work();
+#else
+    pthread_attr_t attr;
+    ASSERT_EQ(pthread_attr_init(&attr), 0);
+    ASSERT_EQ(pthread_attr_setstacksize(&attr, 512 * 1024), 0);
+    pthread_t thread;
+    const int started = pthread_create(&thread, &attr, [](void* w) -> void* {
+        (*static_cast<const std::function<void()>*>(w))();
+        return nullptr;
+    }, const_cast<std::function<void()>*>(&work));
+    pthread_attr_destroy(&attr);
+    ASSERT_EQ(started, 0);
+    pthread_join(thread, nullptr);
+#endif
+}
+
 TEST(Limits, TheDeepestNestingFitsOnTheStack) {
-    // 1 MB is all a program has on Windows.
+    // 1 MB is all a program has on Windows, and 512 KB what a thread has on
+    // macOS.
     const std::string box = "<extrude height=\"1\"><rect width=\"1\""
                             " height=\"1\"/></extrude>";
     const std::pair<std::string, std::string> wrappers[] = {
@@ -139,16 +165,18 @@ TEST(Limits, TheDeepestNestingFitsOnTheStack) {
         { "<intersect>", "</intersect>" },
         { "<union>", "</union>" },
         { "<hull>", "</hull>" },
-        { "<cut face=\"end\">", "</cut>" },
+        { "<cut face=\"end\" type=\"miter\" angle=\"0\">", "</cut>" },
         { "<group transform=\"translate(0, 0, 1)\">", "</group>" },
     };
-    for (const auto& [open, close] : wrappers) {
-        std::string body = box;
-        for (int i = 0; i < 245; ++i) body = open + body + close;
-        const auto result = eval_part(body);
-        ASSERT_TRUE(result.ok()) << open;
-        EXPECT_EQ(result.parts.at(0).mesh.triangle_count(), 12u) << open;
-    }
+    on_a_small_stack([&] {
+        for (const auto& [open, close] : wrappers) {
+            std::string body = box;
+            for (int i = 0; i < 245; ++i) body = open + body + close;
+            const auto result = eval_part(body);
+            ASSERT_TRUE(result.ok()) << open;
+            EXPECT_EQ(result.parts.at(0).mesh.triangle_count(), 12u) << open;
+        }
+    });
 }
 
 TEST(Limits, SolidsInBooleans) {

@@ -118,14 +118,22 @@ std::vector<ResolvedPort> collect_ports(
                 " comes to 0 0 0, which is no direction", child.source);
         }
 
-        if (pa.up_expr.empty()) {
-            // As for a sketch (spec §5.2): +z laid into the port's plane,
-            // or +y when the normal runs along z.
-            const Vec3 n = rp.normal.normalized();
-            rp.up = Vec3{0, 0, 1} - n * n.z;
-            if (std::abs(n.z) > 1 - 1e-9) rp.up = Vec3{0, 1, 0};
-        } else {
-            rp.up = read("up", pa.up_expr, { 0, 1, 0 });
+        // As for a sketch (spec §5.2): +z laid into the port's plane, or +y
+        // when the normal runs along z.
+        const Vec3 n = rp.normal.normalized();
+        Vec3 derived = Vec3{0, 0, 1} - n * n.z;
+        if (std::abs(n.z) > 1 - 1e-9) derived = Vec3{0, 1, 0};
+        rp.up = pa.up_expr.empty() ? derived : read("up", pa.up_expr, derived);
+        if (rp.up.cross(n).length() <= 1e-9 * rp.up.length()) {
+            // A normal of 0 0 0 has been reported above.
+            if (rp.normal.length() != 0) {
+                report_by_version(diagnostics, modules, module_of(modules, child),
+                    CompileError::Composition, "port `" + pa.name + "`: `up`"
+                    " is 0 0 0 or runs along `normal`, so it does not say how"
+                    " a mated part is turned; give a direction across the"
+                    " normal, or leave `up` out", child.source);
+            }
+            rp.up = derived;
         }
 
         out.push_back(rp);
@@ -781,24 +789,21 @@ void compile_one_assembly(Solver& s, std::uint32_t asm_idx)
     //
     // Consistent cycles (the closing edge agrees with the BFS path)
     // are a feature — they document the structure without breaking
-    // it. We only warn when the cycle inconsistently closes.
+    // it. One that does not close can't be built as written.
     for (const auto k : back_edges) {
         const auto& c = connects[k];
         auto consistent = connect_consistent(c);
         if (!consistent) continue;       // port-not-found already errored
         if (*consistent) continue;       // cycle closes consistently
 
-        CompileError w;
-        w.category = CompileError::Composition;
-        w.message  = "assembly `" + asm_name +
-            "`: <connect a=`" + instances[c.inst_a].id +
-            "." + c.port_a + "` b=`" + instances[c.inst_b].id +
-            "." + c.port_b + "`> closes a cycle whose closing transform"
-            " disagrees with the rest of the connect graph (over-"
-            "constrained design — at least one mate must be relaxed"
-            " or the geometry adjusted)";
-        w.source   = c.source;
-        warnings_out.push_back(std::move(w));
+        report_by_version({ errors_out, warnings_out }, s.modules,
+            module_of(s.modules, doc.nodes[asm_idx]), CompileError::Composition,
+            "assembly `" + asm_name + "`: <connect a=`" +
+            instances[c.inst_a].id + "." + c.port_a + "` b=`" +
+            instances[c.inst_b].id + "." + c.port_b + "`> closes a cycle whose"
+            " closing transform disagrees with the rest of the connect graph"
+            " (over-constrained design); remove one of the mates, or correct"
+            " the ports", c.source);
     }
 
     // 6. Build the output: a <part>, or a <def> for an imported assembly.

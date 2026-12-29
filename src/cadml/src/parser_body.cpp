@@ -928,6 +928,34 @@ struct Walker {
                 "<for> has both `values` and a range; `values` is used."
                 " Remove `from`, `to` and `steps`, or `values`", range);
         }
+        if (type == NodeType::Pattern) {
+            const std::string_view kind = xml_node.attribute("type").value();
+            const char* unread = kind == "circular" ? "spacing"
+                               : kind == "linear"   ? "angle" : nullptr;
+            if (unread && xml_node.attribute(unread)) {
+                tighten(ParseError::Schema,
+                    "<pattern type=\"" + std::string(kind) + "\"> does not"
+                    " read `" + unread + "`; " + (kind == "circular"
+                        ? "its copies are spread over `angle`"
+                        : "its copies are `spacing` apart"), range);
+            }
+        }
+        // In compiled text a loop has been written out, perhaps as one shape.
+        if (type == NodeType::Cut && !compiled &&
+            !*xml_node.attribute("type").value()) {
+            int shapes = 0;
+            for (const auto& child : xml_node.children()) {
+                if (child.type() != pugi::node_element) continue;
+                const std::string_view name = child.name();
+                shapes += name == "for" || name == "pattern" ? 2 : 1;
+            }
+            if (shapes < 2) {
+                tighten(ParseError::Schema,
+                    "<cut> cuts nothing; give it `type` (`miter`, `bevel` or"
+                    " `compound`) and an angle, or a second shape to cut"
+                    " with", range);
+            }
+        }
         if (type == NodeType::Unknown) return;
         if (parent == NO_NODE) {
             if (type != NodeType::Part && type != NodeType::Assembly &&

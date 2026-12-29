@@ -373,7 +373,7 @@ A mating point on a part or def. It builds nothing.
 |---|---|
 | `position` | Where it is, in the part's coordinates |
 | `normal` | The direction out of the part; not `0 0 0` |
-| `up` | A direction in the port's face, which fixes how a mated part is turned about the normal. Default: `+z` laid into the face, or `+y` when the normal runs along z |
+| `up` | A direction in the port's face, which fixes how a mated part is turned about the normal. Not `0 0 0` and not along the normal. Default: `+z` laid into the face, or `+y` when the normal runs along z |
 
 #### `<group [transform=""] [color=""]>`
 
@@ -457,7 +457,7 @@ Widths, heights and radii must be greater than 0; `rx` and `ry` may be 0.
 
 An outline in [SVG path data](svg-subset.md). End each outline with `Z`.
 An outline inside another is a hole. Outlines must not cross themselves
-or each other. `<sweep>`, `<shell>` and `<loft>` take a single outline.
+or each other, and none may be drawn twice. `<sweep>`, `<shell>` and `<loft>` take a single outline.
 
 #### `<sketch [plane=xy] [origin="0 0 0"] [rotation=0] [normal=""]>`
 
@@ -648,8 +648,8 @@ id of the instance it mates to.
 
 A `<connect>` between two instances that are not joined yet places the
 second on the first. One between instances that are joined already is
-checked: when it disagrees with the other mates the compiler warns and
-keeps the placement. Instances that no mate joins to the rest stand at
+checked, and it is an error when it disagrees with the other mates.
+Instances that no mate joins to the rest stand at
 the origin, with a warning that lists them.
 
 An `at`, `port` or `<connect>` that names an instance or port that does
@@ -1002,7 +1002,7 @@ Cuts one end of its first child with a tilted plane.
 | Attribute | Meaning |
 |---|---|
 | `face` | `start` or `end`: the child's lowest or highest end along z |
-| `type` | `miter`: tilted along x by `angle`. `bevel`: along y by `angle`. `compound`: turned about y by `miter`, then about x by `bevel`. Absent: the other children are the cutter |
+| `type` | `miter`: tilted along x by `angle`. `bevel`: along y by `angle`. `compound`: turned about y by `miter`, then about x by `bevel`. Absent: the other children are the cutter, and there must be one |
 
 The plane passes through the edge that stays, not through the middle of
 the end, so the stock keeps its full length there. A positive angle keeps
@@ -1016,8 +1016,8 @@ of the far end of the stock is reported.
 
 | `type` | Copy `i`, from 0 to `count - 1` |
 |---|---|
-| `linear` | moved by `i × spacing` along `axis`; `spacing` is required |
-| `circular` | turned by `i × angle / count` about `axis` through the origin |
+| `linear` | moved by `i × spacing` along `axis`; `spacing` is required, `angle` is not read |
+| `circular` | turned by `i × angle / count` about `axis` through the origin; `spacing` is not read |
 
 `count` is a whole number from 1 to 10 000 and includes the copy that is
 not moved. `axis` is an alias or a vector, of which only the direction
@@ -1104,7 +1104,7 @@ one described and probably not the one meant:
 - a profile drawn clockwise, which is turned round;
 - a setting below an import or a param;
 - an `<stl>` mesh that is not closed or holds a triangle twice;
-- instances that no mate joins, and a `<connect>` that disagrees (§6.5);
+- instances that no mate joins (§6.5);
 - a part in several loose pieces, or with a sheet of no thickness in it
   (`cadmlcheck`);
 - a `texture-scale` that is not positive.
