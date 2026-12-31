@@ -1,6 +1,6 @@
-version 0.3
+version 0.4
 units mm
-description "Texture showcase: a plank, a tile and a plain cube side by side. The plank and the tile carry the same checker.png through <part texture>, at two different texture-scale values, so a renderer that supports spec-0.3 textures shows one tiled coarsely and one finely; the cube has only a colour. Textures are appearance only — every part here has exactly the geometry, volume and exports it would have without them."
+description "Texture showcase: a plank, a tile and a plain cube side by side. The plank and the tile carry the same checker.png through <part texture>, at two different texture-scale values, so a renderer that supports textures shows one tiled coarsely and one finely; the cube has only a colour. Textures are appearance only — every part here has exactly the geometry, volume and exports it would have without them."
 
 param plank-l = 120
 param plank-w = 30

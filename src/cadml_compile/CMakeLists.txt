@@ -4,6 +4,8 @@
 add_library(cadml_compile STATIC
     src/bundler.cpp
     src/lua_string_eval.cpp
+    src/namespaces.cpp
+    src/specialise.cpp
     src/subtree_ops.cpp
     src/unrollers.cpp
     src/assembly_compiler.cpp
@@ -21,6 +23,8 @@ if (CADML_BUILD_TESTS)
         tests/test_imports.cpp
         tests/test_in_memory.cpp
         tests/test_lua_imports.cpp
+        tests/test_outside_params.cpp
+        tests/test_values_passed.cpp
         tests/test_param_validation.cpp
         tests/test_dotted_port_paths.cpp
         tests/test_subtree_ops.cpp

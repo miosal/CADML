@@ -59,19 +59,18 @@ function hub_profile()
     local bore_r = cadml.param("bore-r")
     local bt     = cadml.param("back-t")
     local pts = {}
-    -- Top: bore to hub inlet with fillet.
-    table.insert(pts, { bore_r,    H_H + 2 })
-    table.insert(pts, { H_R0 - 0.5, H_H + 2 })
-    table.insert(pts, { H_R0,      H_H + 1.5 })
-    table.insert(pts, { H_R0,      H_H })
-    -- Concave meridional curve.
-    for i = 1, 50 do
+    -- Counter-clockwise: backplate, concave meridional curve, then the
+    -- top from the hub inlet (with its fillet) back to the bore.
+    table.insert(pts, { bore_r, -bt })
+    table.insert(pts, { H_R1,   -bt })
+    for i = 50, 1, -1 do
         local t = i / 50
         table.insert(pts, { hub_r(t), hub_z(t) })
     end
-    -- Backplate.
-    table.insert(pts, { H_R1,   -bt })
-    table.insert(pts, { bore_r, -bt })
+    table.insert(pts, { H_R0,      H_H })
+    table.insert(pts, { H_R0,      H_H + 1.5 })
+    table.insert(pts, { H_R0 - 0.5, H_H + 2 })
+    table.insert(pts, { bore_r,    H_H + 2 })
     return cadml.path(pts)
 end
 

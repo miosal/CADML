@@ -2,6 +2,7 @@
 // Copyright 2026 miosal@cadml.org
 
 #include <cadml/compile/bundler.hpp>
+#include <cadml/constants.hpp>
 
 #include <gtest/gtest.h>
 
@@ -33,12 +34,58 @@ TEST(Bundler, MinimalPart) {
     EXPECT_NE(r.flat_text.find("circle"), std::string::npos);
 }
 
-TEST(Bundler, EmptyInputErrors) {
-    // Per spec: empty file is OK at parser level but bundler should
-    // probably warn about no exports. Today we accept it.
-    auto r = cs("");
-    EXPECT_TRUE(r.ok());
-    EXPECT_FALSE(r.flat_text.empty());  // at least the version line
+TEST(Bundler, AFileWithNothingToBuildIsAnError) {
+    for (const char* source : { "", "version 0.3\nunits mm\nparam a = 1\n",
+                                "version 0.4\n<def name=\"d\"/>" }) {
+        const auto r = cs(source);
+        ASSERT_EQ(r.errors.size(), 1u) << source;
+        EXPECT_NE(r.errors[0].message.find("no <part> and no <assembly>"),
+                  std::string::npos);
+        EXPECT_TRUE(r.errors[0].source.valid());
+    }
+}
+
+TEST(Bundler, APartThatHoldsNoGeometryIsReported) {
+    const std::string body =
+        "<part name=\"p\"><param name=\"a\" value=\"1\"/>"
+        "<port name=\"top\" position=\"0 0 0\" normal=\"+z\"/></part>";
+    const auto now = cs("version 0.4\n" + body);
+    ASSERT_EQ(now.errors.size(), 1u);
+    EXPECT_NE(now.errors[0].message.find("<part name=\"p\"> holds no geometry"),
+              std::string::npos);
+    const auto older = cs("version 0.3\n" + body);
+    EXPECT_TRUE(older.ok());
+    EXPECT_EQ(older.warnings.size(), 1u);
+}
+
+TEST(Bundler, AnUnknownNameIsReportedOnceWithTheNearest) {
+    const std::string solid = "<extrude height=\"1\"><circle r=\"1\"/></extrude>";
+    const std::string def = "version 0.4\n<def name=\"bracket\">" + solid + "</def>";
+    const std::pair<std::string, std::string> wrong[] = {
+        { "<part name=\"p\"><extrud height=\"1\"><circle r=\"1\"/></extrud></part>",
+          ". Did you mean `<extrude>`?" },
+        { "<part name=\"p\"><braket/></part>", ". Did you mean `<bracket>`?" },
+        { "<assembly name=\"a\"><braket id=\"x\"/></assembly>",
+          ". Did you mean `<bracket>`?" },
+        { "<assembly name=\"a\"><bracket id=\"y\"/>"
+          "<braket id=\"x\" at=\"y.top\" port=\"foot\"/></assembly>",
+          ". Did you mean `<bracket>`?" },
+        { "<part name=\"p\"><box/></part>", "an import or a local <def>" },
+    };
+    for (const auto& [body, ending] : wrong) {
+        const auto r = cs(def + body);
+        ASSERT_EQ(r.errors.size(), 1u) << body;
+        EXPECT_TRUE(r.errors[0].message.ends_with(ending)) << r.errors[0].message;
+    }
+    // The name is right, so what it holds is what is wrong.
+    const std::string held = "<part name=\"p\"><bracket>" + solid + "</bracket></part>";
+    const auto r = cs(def + held);
+    ASSERT_EQ(r.errors.size(), 1u);
+    EXPECT_NE(r.errors[0].message.find("<extrude> is written inside the"
+                                       " instance <bracket>"), std::string::npos);
+    const auto older = cs("version 0.3" + def.substr(11) + held);
+    EXPECT_TRUE(older.ok());
+    EXPECT_EQ(older.warnings.size(), 1u);
 }
 
 TEST(Bundler, MalformedXMLPropagatesError) {
@@ -123,6 +170,10 @@ TEST(Bundler, StripSourcesOmitsSourcesAndSrcAttrs) {
 // <assembly> is compiled by the assembly compiler — see
 // test_assembly_compiler.cpp. An empty assembly (no instances)
 // compiles to an empty <part>.
+TEST(Bundler, EmptyAssemblyIsAnErrorFrom04) {
+    EXPECT_FALSE(cs("version 0.4\n<assembly name=\"x\"/>").ok());
+}
+
 TEST(Bundler, EmptyAssemblyCompilesToEmptyPart) {
     auto r = cs(
         "version 0.1\n"
@@ -139,7 +190,7 @@ TEST(Bundler, EmptyAssemblyCompilesToEmptyPart) {
 
 TEST(Bundler, BundlingSameSourceTwiceProducesByteEqualOutput) {
     // The spec promises byte-stable .fcadml output for a given input
-    // (language.md §10.7, flat-ir.md §7). Compile the same source
+    // (language.md §10.7). Compile the same source
     // twice in this process and assert byte equality — catches any
     // surviving hash-order iteration in the bundler.
     const std::string src =
@@ -221,12 +272,12 @@ TEST(Bundler, Spec02VersionAccepted) {
 }
 
 TEST(Bundler, UnknownSpecVersionRejected) {
-    // One past kSpecLatest (0.3 as of the texture revision).
-    auto r = cs("version 0.4\n<part name=\"p\"/>");
+    // One past kSpecLatest (0.4).
+    auto r = cs("version 0.5\n<part name=\"p\"/>");
     ASSERT_FALSE(r.ok());
     EXPECT_NE(r.errors[0].message.find("unrecognized spec version"),
               std::string::npos);
-    EXPECT_NE(r.errors[0].message.find("0.3.x"), std::string::npos);
+    EXPECT_NE(r.errors[0].message.find("0.4.x"), std::string::npos);
 }
 
 TEST(Bundler, StlNotReservedInSpec01) {
@@ -409,7 +460,7 @@ TEST(Bundler, LuaScriptPreservedThroughBundling) {
     EXPECT_TRUE(r.ok()) << (r.errors.empty() ? "" : r.errors[0].message);
     // The <script> block is preserved in the flat output for source-map
     // provenance, even though its functions have already been invoked
-    // eagerly at bundle time (spec §9.2; compiler.md §2.10).
+    // eagerly at bundle time (spec §9.2).
     EXPECT_NE(r.flat_text.find("<script"), std::string::npos);
     EXPECT_NE(r.flat_text.find("naca"), std::string::npos);
     // Lua-call expressions are evaluated eagerly: the {naca(...)} body
@@ -693,4 +744,14 @@ TEST(Bundler, TextureSrcInSingleFileModeRejected) {
     EXPECT_EQ(r.errors[0].category, CompileError::Import);
     EXPECT_NE(r.errors[0].message.find("no base directory"),
               std::string::npos);
+}
+
+TEST(Bundler, AMistakeRepeatedIsReportedAFewHundredTimesAtMost) {
+    std::string text = "version 0.4\nunits mm\n<part name=\"p\">";
+    for (int i = 0; i < 1000; ++i) text += "<nonsense/>";
+    const auto r = compile_string(text + "</part>");
+    ASSERT_EQ(r.errors.size(), kMaxDiagnostics + 1);
+    EXPECT_EQ(r.errors.back().message,
+              std::to_string(1000 - kMaxDiagnostics) +
+              " more errors are not shown");
 }

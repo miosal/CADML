@@ -69,38 +69,37 @@ std::string map_units(std::string_view u) {
         "` (expected mm, cm, m, in, or ft)");
 }
 
-// ─── XML escaping ─────────────────────────────────────────────────────
-//
-// Escape an attribute value for XML emission. Same surface as
-// serializer.cpp::xml_escape_attr but local to the exporter — the 3MF
-// XML is a leaf concern of this file and we don't want a public-API
-// dependency on the parser library here.
-std::string xml_escape_attr(std::string_view value) {
+// Text for an attribute or an element of the 3MF XML. Bytes that are not
+// UTF-8, and characters XML does not allow, become U+FFFD: a name is the
+// author's text, and one bad byte must not make the whole file unreadable.
+std::string xml_escape(std::string_view value) {
     std::string out;
     out.reserve(value.size() + 8);
-    for (char ch : value) {
-        switch (ch) {
-            case '&':  out += "&amp;";  break;
-            case '<':  out += "&lt;";   break;
-            case '>':  out += "&gt;";   break;
-            case '"':  out += "&quot;"; break;
-            default:   out.push_back(ch);
+    for (std::size_t i = 0; i < value.size();) {
+        const auto byte = [&](std::size_t k) {
+            return i + k < value.size() ? static_cast<unsigned char>(value[i + k]) : 0u;
+        };
+        const unsigned lead = byte(0);
+        const std::size_t length = lead < 0x80 ? 1 : lead >> 5 == 0x6 ? 2
+                                 : lead >> 4 == 0xE ? 3 : lead >> 3 == 0x1E ? 4 : 0;
+        unsigned code = length <= 1 ? lead : lead & (0x3Fu >> (length - 1));
+        bool valid = length != 0;
+        for (std::size_t k = 1; valid && k < length; ++k) {
+            valid = byte(k) >> 6 == 0x2;
+            code = code << 6 | (byte(k) & 0x3F);
         }
-    }
-    return out;
-}
-
-std::string xml_escape_text(std::string_view value) {
-    // Element-text escaping needs <, >, &; quotes are fine in text.
-    std::string out;
-    out.reserve(value.size() + 8);
-    for (char ch : value) {
-        switch (ch) {
-            case '&': out += "&amp;"; break;
-            case '<': out += "&lt;";  break;
-            case '>': out += "&gt;";  break;
-            default:  out.push_back(ch);
-        }
+        constexpr unsigned shortest[] = { 0, 0, 0x80, 0x800, 0x10000 };
+        const bool formed = valid;
+        valid = valid && code >= shortest[length] && code <= 0x10FFFF &&
+                !(code >= 0xD800 && code <= 0xDFFF) && code != 0xFFFE && code != 0xFFFF &&
+                (code >= 0x20 || code == '\t' || code == '\n' || code == '\r');
+        if (!valid)           out += "\xEF\xBF\xBD";
+        else if (code == '&') out += "&amp;";
+        else if (code == '<') out += "&lt;";
+        else if (code == '>') out += "&gt;";
+        else if (code == '"') out += "&quot;";
+        else                  out.append(value.substr(i, length));
+        i += formed ? length : 1;
     }
     return out;
 }
@@ -185,7 +184,7 @@ std::string emit_model_xml(const FlatEvalResult& result,
 
     if (!opts.title.empty()) {
         xml << "  <metadata name=\"Title\">"
-            << xml_escape_text(opts.title) << "</metadata>\n";
+            << xml_escape(opts.title) << "</metadata>\n";
     }
 
     // ── Resources block ───────────────────────────────────────────────
@@ -216,9 +215,9 @@ std::string emit_model_xml(const FlatEvalResult& result,
         xml << "    <basematerials id=\"" << kBaseMaterialsId << "\">\n";
         for (std::size_t i = 0; i < base_colors.size(); ++i) {
             xml << "      <base name=\""
-                << xml_escape_attr(base_names[i])
+                << xml_escape(base_names[i])
                 << "\" displaycolor=\""
-                << xml_escape_attr(base_colors[i])
+                << xml_escape(base_colors[i])
                 << "\"/>\n";
         }
         xml << "    </basematerials>\n";
@@ -247,7 +246,7 @@ std::string emit_model_xml(const FlatEvalResult& result,
 
         xml << "    <object id=\"" << id << "\" type=\"model\"";
         if (!part.name.empty()) {
-            xml << " name=\"" << xml_escape_attr(part.name) << "\"";
+            xml << " name=\"" << xml_escape(part.name) << "\"";
         }
 
         // Material assignment via pid+pindex.

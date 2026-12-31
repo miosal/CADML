@@ -3,12 +3,18 @@
 
 #include <cadml/parser.hpp>
 
+#include <cadml/expression.hpp>
+#include <cadml/text.hpp>
+
+#include "parser_checks.hpp"
+
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
 #include <cstdlib>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace cadml {
@@ -23,18 +29,6 @@ struct Cursor {
     std::uint32_t    line = 1;     // 1-based
     std::uint32_t    col  = 1;     // 1-based
 };
-
-void advance(Cursor& c, std::size_t n) {
-    for (std::size_t i = 0; i < n && c.pos < c.src.size(); ++i) {
-        if (c.src[c.pos] == '\n') {
-            ++c.line;
-            c.col = 1;
-        } else {
-            ++c.col;
-        }
-        ++c.pos;
-    }
-}
 
 // True if `c` is at end of source.
 bool at_end(const Cursor& c) {
@@ -236,7 +230,8 @@ bool is_setting_keyword(std::string_view tok) {
            tok == "description" ||
            tok == "tags" ||
            tok == "catalogue-version" ||
-           tok == "interference-tolerance";
+           tok == "interference-tolerance" ||
+           tok == "compiled";
 }
 
 // Apply a setting to DocumentMeta. Returns nullopt on success, or an
@@ -258,6 +253,11 @@ std::optional<std::string> apply_setting(DocumentMeta& meta,
             ++dots;
         }
         meta.version = normalised;
+        return std::nullopt;
+    }
+    if (key == "compiled") {
+        if (!trim(value).empty()) return std::string("`compiled` takes no value");
+        meta.compiled = true;
         return std::nullopt;
     }
     if (key == "units") {
@@ -363,10 +363,8 @@ ImportParse parse_import_line(std::string_view line) {
     } else {
         // Default alias: filename (last path component) without extension.
         // Validate against the identifier grammar (spec §2.8) — this is
-        // SECURITY-RELEVANT. The alias is concatenated verbatim into a
-        // generated Lua wrapper (wrap_lua_module in bundler.cpp); a
-        // filename like `lib"]=nil _G.io=require('io') --.lua` would
-        // bypass the Lua sandbox if not validated here.
+        // SECURITY-RELEVANT. The alias is written verbatim into the Lua
+        // text of the compiled output (as_module_call in serializer.cpp).
         const auto& p = decl.path;
         std::size_t slash = p.find_last_of('/');
         const std::string base = (slash == std::string::npos) ? p : p.substr(slash + 1);
@@ -424,9 +422,17 @@ ParamParse parse_param_line(std::string_view line) {
         return out;
     }
 
+    const auto word_end = rest.find_first_of(" \t=");
+    if (word_end != 0 && !rest.empty()) {
+        out.error = "param `" + std::string(*name_id) +
+                    std::string(rest.substr(0, word_end)) + "`: a name holds only"
+                    " lowercase letters, digits and hyphens";
+        return out;
+    }
     rest = ltrim(rest);
     if (rest.empty() || rest[0] != '=') {
-        out.error = std::string("param: expected `=` after name");
+        out.error = "param `" + std::string(*name_id) +
+                    "`: expected `=` after the name";
         return out;
     }
     rest = ltrim(rest.substr(1));
@@ -540,6 +546,32 @@ bool can_appear_in(Section s, std::string_view first_token, bool is_param_kw) {
 
 }  // namespace
 
+namespace detail {
+
+std::optional<std::string> param_range_problem(std::string_view value,
+                                               std::optional<double> min,
+                                               std::optional<double> max) {
+    const auto text = [](double v) { return format_double_canonical(v, 15); };
+    if (min && max && *min > *max) {
+        return "min=" + text(*min) + " is greater than max=" + text(*max);
+    }
+    const auto v = parse_double_strict(trim(value));
+    if (!v) return std::nullopt;
+    if (min && *v < *min) {
+        return "the default " + text(*v) + " is below min=" + text(*min);
+    }
+    if (max && *v > *max) {
+        return "the default " + text(*v) + " is above max=" + text(*max);
+    }
+    return std::nullopt;
+}
+
+bool is_frontmatter_keyword(std::string_view word) {
+    return word == "param" || word == "import" || is_setting_keyword(word);
+}
+
+}  // namespace detail
+
 // ─── Public entry point ─────────────────────────────────────────────────
 
 FrontmatterResult parse_frontmatter(std::string_view source,
@@ -552,6 +584,7 @@ FrontmatterResult parse_frontmatter(std::string_view source,
 
     Section section = Section::Settings;
     std::unordered_set<std::string> seen_settings;
+    std::unordered_map<std::string, std::uint32_t> param_lines;
 
     auto push_error = [&](std::string msg, SourceRange r) {
         ParseError e;
@@ -576,6 +609,20 @@ FrontmatterResult parse_frontmatter(std::string_view source,
     // exit from the parse loop rather than per import line, because
     // frontmatter ordering is a style rule, not enforced — the `version`
     // line may arrive after an import.
+    // What 0.4 made an error and an older file is only warned about.
+    std::vector<ParseError> since_04;
+    // Params whose value does not read to its end, each with its message.
+    std::vector<std::pair<std::size_t, std::size_t>> unread;
+    auto tighten = [&](ParseError::Category category, std::string msg,
+                       SourceRange r) {
+        ParseError e;
+        e.category = category;
+        e.message = std::move(msg);
+        e.source = r;
+        e.source.file = file_id;
+        since_04.push_back(std::move(e));
+    };
+
     auto check_aliases = [&]() {
         const auto spec = spec_version_from_string(out.meta.version);
         for (const auto& decl : out.imports) {
@@ -594,6 +641,39 @@ FrontmatterResult parse_frontmatter(std::string_view source,
         }
     };
 
+    // Run at every exit: these need the `version` line, which may come late.
+    auto finish = [&]() {
+        check_aliases();
+        if (out.meta.compiled) {
+            if (!out.imports.empty()) {
+                push_error("a compiled file has no `import` lines; remove "
+                           "`compiled` if this file is written by hand",
+                           out.imports.front().source);
+            }
+            if (!out.params.empty()) {
+                push_error("a compiled file has no `param` lines; remove "
+                           "`compiled` if this file is written by hand",
+                           out.params.front().source);
+            }
+        }
+        const bool before_04 =
+            spec_version_from_string(out.meta.version) < kSpecV04;
+        // Before 0.4 a value was read as far as it went.
+        for (const auto& [param, message] : unread) {
+            if (!before_04) break;
+            auto& value = out.params[param].value_expr;
+            const auto read = leading_expression(value, /*whole=*/true);
+            if (read == value) continue;
+            since_04[message].message += "; read as `" + read + "`";
+            value = read;
+        }
+        auto& sink = before_04 ? out.warnings : out.errors;
+        for (auto& e : since_04) {
+            if (before_04) e.message += "; this is an error from version 0.4";
+            sink.push_back(std::move(e));
+        }
+    };
+
     while (!at_end(c)) {
         // Peek: if the next non-whitespace character is `<`, frontmatter
         // is over and the body starts here.
@@ -606,7 +686,7 @@ FrontmatterResult parse_frontmatter(std::string_view source,
         }
         if (!at_end(probe) && probe.src[probe.pos] == '<') {
             out.body_offset = probe.pos;
-            check_aliases();
+            finish();
             return out;
         }
 
@@ -639,12 +719,14 @@ FrontmatterResult parse_frontmatter(std::string_view source,
                            (section == Section::Settings ||
                             section == Section::Imports)) {
                     section = Section::Params;
+                } else if (first == "import") {
+                    tighten(ParseError::Parse,
+                        "`import` lines come before the first `param` "
+                        "line; move this one up",
+                        line_range);
                 } else {
-                    // Order is a style rule (settings → imports →
-                    // params), not a semantic constraint — accept the
-                    // statement and emit a warning so authoring tools
-                    // still see the lint, but the build doesn't fail
-                    // on a misplaced `units` after an import.
+                    // A setting below an import or a param reads the
+                    // same wherever it stands, so it is only a warning.
                     push_warning(
                         "frontmatter ordering: `" + std::string(first) +
                         "` appears out of the conventional order "
@@ -670,6 +752,33 @@ FrontmatterResult parse_frontmatter(std::string_view source,
             }
             if (pr.decl) {
                 pr.decl->source = line_range;
+                const auto& d = *pr.decl;
+                const std::string where = "param `" + d.name + "`: ";
+                const auto [first_decl, is_new] =
+                    param_lines.emplace(d.name, line_range.line);
+                if (!is_new) {
+                    tighten(ParseError::Parse,
+                        where + "already declared on line " +
+                        std::to_string(first_decl->second) +
+                        "; remove one of the two",
+                        line_range);
+                }
+                if (auto problem =
+                        detail::param_range_problem(d.value_expr, d.min, d.max)) {
+                    tighten(ParseError::Validation, where + *problem,
+                            line_range);
+                }
+                const auto declared = [&](std::string_view name) {
+                    return param_lines.count(std::string(name)) != 0;
+                };
+                const auto problem = check_expression(d.value_expr, declared);
+                if (problem && problem->kind == ExpressionError::TooDeep) {
+                    push_error(where + problem->message, line_range);
+                } else if (problem) {
+                    unread.emplace_back(out.params.size(), since_04.size());
+                    tighten(ParseError::Expression, where + problem->message,
+                            line_range);
+                }
                 out.params.push_back(std::move(*pr.decl));
             }
         } else if (first == "import") {
@@ -703,7 +812,7 @@ FrontmatterResult parse_frontmatter(std::string_view source,
     }
 
     out.body_offset = c.pos;
-    check_aliases();
+    finish();
     return out;
 }
 

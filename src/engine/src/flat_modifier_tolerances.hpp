@@ -20,7 +20,7 @@ namespace cadml::engine::detail {
 //     boundary of the predicate.
 inline constexpr double kFlatCrossSqEps = 1e-12;
 
-// ─── Tier 1 predicate (flat_edge_topology.cpp) ────────────────────────
+// ─── Edges that can be beveled (flat_edge_topology.cpp) ───────────────
 
 // "Sharp dihedral" threshold: convex edges with dihedral ≥ this value
 // are treated as curve-approximation segments and rejected. π − π/6
@@ -36,32 +36,11 @@ inline constexpr double kFlatCrossSqEps = 1e-12;
 // same threshold; the two MUST stay equal.
 inline constexpr double kSharpDihedral = ::cadml::kSharpDihedralRad;
 
-// ─── Chamfer (flat_geometry.cpp) ──────────────────────────────────────
-
-// (No knobs — chamfer prism geometry is parameter-free given width.)
-
 // ─── Fillet (flat_geometry.cpp) ───────────────────────────────────────
 
-// Number of segments per fillet's quarter-cylinder. 16 for a full
-// circumference → 4 visible segments per edge (a quarter-arc). Higher
-// values smooth the visible curve at cost of triangle count;
-// triangle count scales linearly.
-//
-// `tessellate_circle` (used by `<circle>` profile evaluation) defaults
-// to 32 segments while fillet cylinders default to 16. The numbers
-// are tuned for different roles — profile circles need to read as
-// smooth on their own, fillet cylinders only show a quarter-arc per
-// edge. A future user-controllable detail level could unify them.
+// Sides of the full circle a fillet is cut from in documents older than
+// 0.4, whatever its radius. From 0.4 the curve accuracy decides.
 inline constexpr int kFilletCylinderSegments = 16;
-
-// Padding applied to fillet prism corners (in the −t1, −t2 directions)
-// so the original mesh corner is STRICTLY inside the cutter union.
-// Without this, Manifold leaves stray vertices at the original
-// cube-corner positions because the prism apex coincides with the
-// corner. 1e-4 is small enough not to affect visible geometry at
-// typical CAD scales (mm to m) but large enough to escape Manifold's
-// inside/boundary fuzz.
-inline constexpr double kFilletPrismPad = 1e-4;
 
 // ─── Shell (flat_geometry.cpp) ────────────────────────────────────────
 

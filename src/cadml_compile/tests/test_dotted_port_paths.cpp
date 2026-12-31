@@ -193,7 +193,7 @@ TEST(DottedPortPath, MissingTerminalPortErrors) {
 // inner.cadml exports a part with a `tip` port. mid.cadml imports inner
 // and exposes it bare under id "inner-1". outer.cadml imports mid and
 // reaches `inner-1.tip` two levels deep via "mid.inner-1.tip" from the
-// rig. Exercises qualified_def_lookup at depth (mid → mid.inner).
+// rig. Exercises def lookup at depth (mid → mid.inner).
 
 TEST(DottedPortPath, ThreeSegmentNamespaceCascade) {
     TempProject p;

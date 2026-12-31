@@ -1,261 +1,143 @@
-# CADML 0.3 Specification
+# CADML 0.4 specification
 
-**CAD Markup Language** — A declarative XML-based language for parametric solid modelling.
+CADML (CAD Markup Language) describes solid models as text: a few lines
+of settings and params, then XML elements. This page is **normative**. To
+write a part, [Writing CADML](../writing-cadml.md) is enough.
 
-This document is the **normative source of truth** for valid and invalid
-CADML 0.3 syntax, the compilation pipeline that lowers authoring files to the
-flat language the renderer consumes, and the contracts each layer must uphold.
+A sample that starts with a `version` line is a whole file and compiles
+as printed. The others are fragments.
 
-For information not in this document — exact tokenization rules, per-element
-tessellation algorithms, the Lua sandbox specifics, CSG kernel choices, error
-recovery — see the companion documents in the same directory:
+**Errors.** "Is an error" means an error in a file that declares 0.4, and
+a warning with the same text in one that declares an older version. Where
+it is an error in every version, the text says so or §15.4 lists it.
 
-| Topic | Document |
-|---|---|
-| End-to-end pipeline & dataflow | [`../architecture.md`](../architecture.md) |
-| Parser & bundler internals | [`../compiler.md`](../compiler.md) |
-| Per-element mesh-generation semantics | [`../evaluator.md`](../evaluator.md) |
-| Flat-IR (`.fcadml`) format reference | [`./flat-ir.md`](./flat-ir.md) |
-| Expression `{…}` mini-language | [`./expressions.md`](./expressions.md) |
-| SVG path-`d` subset & arc semantics | [`./svg-subset.md`](./svg-subset.md) |
-| Coordinate system, units, winding | [`./coordinate-system.md`](./coordinate-system.md) |
-| Lua embedding & sandbox API | [`../lua-embedding.md`](../lua-embedding.md) |
-| CSG model (Manifold) & manifoldness | [`../csg.md`](../csg.md) |
-| STL / glTF exporter specifics | [`../exporters.md`](../exporters.md) |
-| Error / warning taxonomy | [`../error-model.md`](../error-model.md) |
-| Gotchas & known implementation limits | [`../implementation-notes.md`](../implementation-notes.md) |
-
-If this document and a companion document disagree on any *normative*
-question, this document wins and the companion is wrong. If they disagree
-on an *implementation detail* (a default value, a tolerance, an algorithm
-choice), the companion document is authoritative.
-
----
+Companion pages, normative for their subject as far as this page does
+not say otherwise: [expressions](expressions.md), [path
+data](svg-subset.md), [coordinates and units](coordinate-system.md). The
+scripts' library and limits are in [Lua embedding](../lua-embedding.md).
 
 ## 1. Overview
 
-### 1.1 Two-tier model
+### 1.1 Two kinds of file
 
-CADML has two distinct file shapes:
+- **`.cadml`** is what people and programs write. It may import other
+  files, hold assemblies and loops, and call Lua.
+- **`.fcadml`** is the flat form the compiler makes of it (§10): one
+  file, no imports, loops or assemblies. The engine builds solids from
+  it.
 
-- **Authoring CADML** (`.cadml`) — what humans write. May contain imports,
-  assemblies, parametric instances, iteration, and Lua scripting.
-- **Flat CADML** (`.fcadml`) — what renderers and analysis tools
-  consume internally. Self-contained; no imports, no assembly
-  composition, no iteration. One or more renderable parts plus the
-  named definitions they reference.
+Every tool takes a `.cadml` and compiles it itself. A `.lua` file is a
+module of functions, reached by `import`.
 
-A compiler (`cadml::compile`) lowers `.cadml` to `.fcadml`. Every CLI
-tool in the reference implementation accepts a `.cadml` entry directly
-and runs the lowering internally — `.fcadml` is the on-the-wire
-intermediate, useful when you want to ship a self-contained artifact
-to another machine or inspect the bundler's output. The split mirrors
-HTML/JSX:
+### 1.2 Principles
 
-```
-[ .cadml authoring ]   →   cadml_compile   →   [ .fcadml flat ]   →   evaluator
-```
+1. **Exact dimensions.** `<fillet radius="2"/>` gives a fillet of 2 or an
+   error. Geometry that cannot be built as written is never replaced by
+   something else.
+2. **Composition over generality.** Where a modifier cannot handle a
+   shape, build the shape from simpler pieces.
+3. **Traceable.** Every solid leads back to the line that made it.
 
-### 1.2 Design principles
+## 2. File structure
 
-1. **XML body, line-oriented frontmatter.** Geometry is expressed as XML
-   elements; declarations (version, params, imports) are one per line.
-2. **Exact dimensions.** `<fillet radius="2"/>` produces a 2 mm fillet or
-   errors. No silent approximation.
-3. **The engine consumes a small language.** Authoring constructs (imports,
-   assemblies, iteration) are compiled away. The flat language has no
-   composition primitives.
-4. **Composition over generality.** When a modifier can't handle complex
-   inputs, the answer is to decompose the geometry across files and assemble.
-5. **Source-mapped.** Every node in the flat output traces back to a line
-   in an authoring file.
-
-### 1.3 File extensions
-
-| Extension | Role | Read by |
-|---|---|---|
-| `.cadml` | Authoring source | Every CLI tool + editors + humans |
-| `.fcadml` | Flat compiled output (the bundler's intermediate) | Engine / renderer / analysis tools when handed a pre-bundled artifact |
-| `.lua` | Lua module (functions, helpers) | Compiler (via `import`) |
-
----
-
-## 2. File Structure
-
-### 2.1 Authoring file shape
-
-A `.cadml` file consists of a frontmatter block followed by an XML body:
+### 2.1 Shape
 
 ```
-[ Frontmatter — line-oriented ]
-version 0.3
+# frontmatter: one statement per line
+version 0.4
 units mm
-description "..."
-tags "..."
-
-import "x.cadml"
 import "y.lua" as y
-
 param a = 10
 param b = a * 2 (min=5, max=100)
 
-[ Body — XML ]
+<!-- body: XML -->
 <def name="..."> ... </def>
 <script lang="lua"> ... </script>
-
-<part>          OR          <assembly>
-  ...                         ...
-</part>                     </assembly>
+<part name="..."> ... </part>
 ```
 
-### 2.2 Top-level exports
+### 2.2 Exports
 
-Each `.cadml` file exports **one or more** top-level `<part>` and/or
-`<assembly>` elements. Each exported element must carry a unique
-`name="..."` attribute; the file's own filename (without extension)
-is **not** an implicit name.
+A file exports its top-level `<part>`s and `<assembly>`s, one or more. A
+file with none is an error in every version: there is nothing to build
+or import.
 
-The common case is a single export per file — it keeps imports
-unambiguous (`import "bolt.cadml"` then `<bolt/>`). Multiple top-level
-exports are supported for two situations the toolchain handles
-directly:
+Give each export a unique `name`; two of one name are an error in every
+version. The file's name does not count as a name; a part without one is
+listed with an empty name. Each export becomes one output part.
 
-- A file that bundles a related family of parts (e.g.
-  `examples/caster-wheel/caster-wheel.cadml`, which declares three
-  top-level `<part>` elements wrapping imported fork / axle / wheel
-  defs). Each part still gets its own STL / glTF / 3MF mesh under its
-  declared `name`.
-- An import surface that exposes several sub-parts under one filename;
-  importers reference them by name, e.g.
-  `import "bolts.cadml" as hw` then `<hw.m6/>`, `<hw.m8/>`.
+### 2.3 Where the frontmatter ends
 
-A file may also contain:
-- Zero or more `<def>` elements (file-private geometry helpers)
-- Zero or more `<script>` elements (inline Lua)
+The first `<` in the file ends the frontmatter, also when it begins an
+XML comment. The frontmatter has its own comments (§3.6). `<?xml ...?>`
+is an error in every version.
 
-A file with zero top-level exports (only `<def>`s and `<script>`s with
-no `<part>`/`<assembly>`) is an error reported by the bundler — there
-is nothing to import or render. The parser permits empty or partial
-inputs to support incremental editing in tools.
+XML comments are allowed in the body and are dropped by the compiler.
+Text in the body that is in no attribute, `<script>` or comment is an
+error; for a `param`, `import` or setting line found there, the message
+says to move it above the first `<`.
 
-### 2.3 Frontmatter terminates at first `<`
+### 2.4 No root element
 
-The first `<` character in the file (after stripping leading whitespace)
-ends the frontmatter and begins the body. XML processing instructions
-(`<?xml ... ?>`) are not permitted in CADML; they error.
-
-XML comments (`<!-- ... -->`) are permitted inside the body. They are
-parsed and discarded; the AST does not retain them and they do not appear
-in `.fcadml`. Frontmatter uses `#` for comments (Section 3.6); XML-style
-comments in frontmatter are not recognised and would terminate the
-frontmatter at the leading `<`.
-
-### 2.4 Synthetic root
-
-The XML body is parsed as if wrapped in a single synthetic root element.
-Multiple top-level siblings (e.g., a `<def>` and a `<part>`) are valid
-without explicit XML wrapping. The synthetic root is invisible to the AST.
+The elements of the body stand side by side. There is no element around
+them.
 
 ### 2.5 Encoding
 
-Files are UTF-8 encoded. A leading byte-order mark (BOM, `EF BB BF`) is
-permitted and stripped before parsing. Other encodings are rejected with a
-parse error.
+Files are UTF-8; a byte-order mark is accepted. Bytes that are not UTF-8,
+control characters other than tab and line break, and U+FFFE and U+FFFF
+are an error; in an older file they are read as spaces.
 
 ### 2.6 Line endings
 
-Both `LF` (Unix) and `CRLF` (Windows) line endings are accepted. The parser
-normalises to `LF` internally; line numbers in source maps refer to LF-
-counted lines from the start of the file.
+LF and CRLF. Line numbers count from 1.
 
 ### 2.7 Coordinate system
 
-CADML uses a **right-handed, Z-up** coordinate system, matching the standard
-mechanical-engineering convention:
+Right-handed, z up, angles in degrees, lengths in the file's `units`
+([coordinates and units](coordinate-system.md)).
 
-- `+X` → right
-- `+Y` → forward (away from the viewer in a default orthographic front view)
-- `+Z` → up
-- Rotations follow the right-hand rule (positive angle = counter-clockwise
-  when viewed from the positive end of the rotation axis, looking toward
-  the origin)
+### 2.8 Names
 
-The default `<sketch>` plane is `xy` (i.e., looking down the `+Z` axis). All
-numeric coordinates and dimensions are in the units declared in frontmatter
-(default `mm`). Angles are always in degrees.
+The names of parts, assemblies, defs, params, ports, imports and loop
+variables, and `id`s, match `[a-z][a-z0-9-]*`: lowercase ASCII letters,
+digits and hyphens, starting with a letter. For params and import aliases
+a breach is an error in every version. Lua names follow Lua's rules
+(§8.2).
 
-### 2.8 Naming character set
+A port's name is unique in its part, a param's in its element.
 
-Element names, import aliases, `<def>` names, and `<param>` names must
-match the regex `[a-z][a-z0-9-]*` — lowercase ASCII, starting with a
-letter, with hyphens as the kebab-case separator. Underscores, periods,
-slashes, uppercase letters, and non-ASCII characters are not permitted in
-identifier positions. (Periods serve as path separators in `at`/`port`
-references; slashes serve as path separators in import strings.)
+## 3. Frontmatter
 
-Lua identifiers are not subject to this restriction — Lua follows its own
-naming rules, and the auto-translation between CADML kebab-case and Lua
-snake_case bridges the gap (Section 8.2).
+### 3.1 Statements
 
----
+| Statement | Examples |
+|---|---|
+| Setting | `units mm`, `description "..."` |
+| Import | `import "x.cadml" as y` |
+| Param | `param d = 10 (min=3, max=30)` |
 
-## 3. Frontmatter Grammar
+Anything else is an error in every version.
 
-### 3.1 Statement shapes
+### 3.2 Order
 
-Three statement shapes share the frontmatter region:
-
-| Shape | Form | Examples |
-|---|---|---|
-| **Setting** | `<keyword> <value>` | `version 0.3`, `units mm`, `description "..."` |
-| **Directive** | `<keyword> <args>` | `import "x.cadml"`, `interference-tolerance 0.01mm³` |
-| **Param binding** | `param <name> = <expression> [(constraints)]` | `param chord = 100`, `param d = 10 (min=3, max=30)` |
-
-### 3.2 Order rules
-
-Frontmatter sections appear in this fixed order, with optional comments and
-blank lines between any two statements:
-
-```
-1. Settings
-2. Imports
-3. Params
-```
-
-Out-of-order statements (e.g. a `settings` line after `param`s) produce
-a **parse warning** — the file still compiles, but tools that lint
-style are encouraged to surface the warning to the user. The order is a
-convention for readability, not a semantic constraint. Within each
-section, ordering rules:
-
-- **Settings**: any order.
-- **Imports**: any order. Imports do not depend on other imports in 0.3.
-- **Params**: top-to-bottom evaluation. A param may reference any
-  previously-declared param or imported Lua function in its expression;
-  forward references are an error.
+Settings, then imports, then params. A setting further down is a warning,
+an import below a param an error. Params are evaluated from top to bottom
+(§3.5).
 
 ### 3.3 Settings
 
-| Keyword | Value | Default | Description |
+| Keyword | Value | Default | Meaning |
 |---|---|---|---|
-| `version` | spec version (e.g. `0.3` or `0.3.0`) | required | Major.minor or major.minor.patch; both forms accepted |
-| `units` | `mm` / `cm` / `m` / `in` / `ft` | `mm` | Document numeric unit |
-| `description` | quoted string | empty | Human-readable description |
-| `tags` | quoted string (space-separated) | empty | Searchable tags |
-| `catalogue-version` | semver string (`major.minor.patch`) | empty | For catalogue parts only |
-| `interference-tolerance` | volume quantity | `0mm³` | Threshold below which `cadml_check` ignores overlaps |
+| `version` | `0.4` or `0.4.0` | required | The version the file is written for (§15) |
+| `units` | `mm` `cm` `m` `in` `ft` | `mm` | The unit of every length in the file |
+| `description` | quoted text | empty | For people |
+| `tags` | quoted text, separated by spaces | empty | For search |
+| `catalogue-version` | text | empty | For catalogue parts; not checked |
+| `interference-tolerance` | volume | `0` | Overlap that `cadmlcheck` accepts: a number with `mm³`, `cm³`, `m³`, `in³` or `ft³` (or `mm^3`, …), such as `0.01 mm³`, or without, in the cube of `units` |
+| `compiled` | none | absent | Written by the compiler (§10.2); not for authored files |
 
-The `version` value accepts both short (`0.3`) and full (`0.3.0`) forms;
-they are equivalent. Internally the compiler normalises to the
-three-component form.
-
-The `interference-tolerance` value is a number followed optionally by
-a volume unit suffix (`mm³`, `cm³`, `m³`, `in³`, `ft³`). If no unit
-suffix is given, the document's `units` setting applies (cubed). Examples:
-`0.01mm³`, `1`, `0.001 cm³` (whitespace between number and unit is
-permitted but not required).
-
-Multiple values for the same key are an error.
+A setting written twice is an error in every version.
 
 ### 3.4 Imports
 
@@ -263,795 +145,463 @@ Multiple values for the same key are an error.
 import "<path>" [as <alias>]
 ```
 
-| Path form | Resolution |
+The path is relative to the importing file; `ctl/...` is the folder `ctl`
+beside the entry file. Without `as`, the alias is the file name without
+folder and extension.
+
+| Extension | Gives |
 |---|---|
-| `ctl/...` | `<entry-dir>/ctl/<rest>` (catalogue / standard library) |
-| `./...` or `../...` | Relative to the importing file |
-| Bare path (e.g., `shared/x.cadml`) | Relative to the importing file |
+| `.cadml` | Its exports as elements: `<alias/>`, or `<alias.part/>` when there are several |
+| `.lua` | Its functions, as `{alias.name(...)}` (§8.3) |
 
-The default alias is the filename without extension and without leading
-path components: `import "shared/bolt.cadml"` aliases as `bolt`. If a user
-needs a different alias (collision, clarity), they must specify
-`as <alias>`.
+Any other ending is an error in every version.
 
-Dispatch is by file extension:
-
-| Extension | Treated as |
-|---|---|
-| `.cadml` | Geometry module — exports the file's `<part>` or `<assembly>` |
-| `.lua` | Lua module — exports top-level functions or `return`-ed table |
-
-Cycles in `.cadml` import graphs are detected and reported as errors.
-Self-imports (a file importing itself) are also errors. `.lua` files
-cannot import other files in 0.3, so no `.lua` cycles are possible.
+Every file of a document lies in the entry file's folder or below it. A
+path that leaves that folder (`../` from the entry file, an absolute
+path, a link that points outside) is an error in every version, for
+`import`, `<stl src>` and `texture` alike. So are a missing file and a
+file that imports itself, directly or through others. A `.lua` file
+cannot import.
 
 ### 3.5 Params
 
 ```
-param <name> = <expression> [(<constraint>=<value>, ...)]
+param <name> = <expression> [(min=<number>, max=<number>)]
 ```
 
-The name must match the identifier rule from Section 2.8 — strictly
-kebab-case (`[a-z][a-z0-9-]*`). Names with underscores, capitals, or
-non-ASCII characters error at parse time. Names are auto-translated to
-`snake_case` when bound into Lua scope (so `param max-thickness` is
-visible in Lua as `max_thickness`).
+The value is an [expression](expressions.md) over the params above it,
+with or without braces. A reference to a param further down is an error
+that names its line. Declaring a param twice is an error; in an older
+file the later line holds.
 
-The value is any CADML expression: a literal, an arithmetic expression
-referencing earlier params, or a Lua function call. Because params are
-evaluated after all imports have been resolved (per Section 3.2), a
-default may invoke an imported Lua function:
+A default may call a script function. Such calls are made before loops
+are unrolled, so the param may set a count; the result must be a finite
+number. When a param that the call reads gets another value, on an
+instance or from `--param`, the call is made again.
 
-```
-import "ctl/aero/airfoils.lua" as airfoils
-param chord = airfoils.default_chord()
-```
+`min` and `max` are inclusive bounds, literal numbers. They hold for
+every value the param ends up with, in each use that is drawn: the
+default, a value worked out from other params, one passed by an instance
+or by a tool's `--param`. A passed value outside them is an error in
+every version; a default or a worked-out value outside them, and `min`
+above `max`, only from 0.4.
 
-Constraints (optional):
+### 3.6 Comments
 
-| Constraint | Meaning |
-|---|---|
-| `min` | Numeric lower bound (inclusive) |
-| `max` | Numeric upper bound (inclusive) |
+`#` to the end of the line. Blank lines and indentation mean nothing.
 
-Constraints are validated:
+## 4. Body
 
-1. At compile time against the param's declared default.
-2. At compile time against `<X param-name="value"/>` instance overrides.
-3. At runtime against API/programmatic param overrides.
+### 4.1 Top level
 
-A constraint violation at any stage produces a hard error.
+Any number of `<def>` and `<script>` elements and at least one `<part>`
+or `<assembly>`, in any order.
 
-### 3.6 Comments and whitespace
+### 4.2 Vocabulary
 
-- `# ...` to end of line: comment.
-- Blank lines: ignored.
-- Indentation: not significant.
+An element is a built-in (§4.3), an import alias or a `<def>` of this
+file. Any other name is an error that names the nearest one, when there
+is one close by.
 
----
+### 4.3 Built-in names
 
-## 4. Body Grammar
+31 names are reserved and cannot be used for a `<def>` or an import, an
+error in every version:
 
-### 4.1 Top-level structure
+- Structure: `part`, `def`, `assembly`, `connect`, `port`, `group`,
+  `script`, `for`, `svg`
+- 2D: `circle`, `rect`, `path`, `sketch`
+- 2D to 3D: `extrude`, `revolve`, `sweep`, `loft`, `helix`
+- Mesh: `stl`
+- Booleans: `union`, `difference`, `intersect`, `hull`
+- Modifiers: `fillet`, `chamfer`, `shell`, `cut`, `pattern`
+- Data: `param`, `sources`, `source`
 
-The body of a `.cadml` file consists of zero or more top-level
-elements. At least one of them must be `<part>` or `<assembly>` (the
-file's export(s)); others may be `<def>` or `<script>`. See §2.2 for
-the multi-export semantics.
+The names and attributes are those of the version the file declares
+(§15.2): `stl` is free in a `version 0.1` file, and a file older than
+0.3 that uses the `texture` attributes is told to raise its `version`,
+in every version an error.
 
-```
-[any number of <def> and <script> elements]
-[one or more <part> or <assembly> elements]
-```
+### 4.4 Collisions
 
-The order is conventional — most authors put `<def>`s and `<script>`s
-before the exports — but the parser does not enforce ordering within
-the body.
+Defs, imports and built-ins of a file share one set of names, each used
+once. Two defs of one name are an error in every version; §9.5 says what
+an import that collides does in an older file.
 
-### 4.2 Element vocabulary
+### 4.5 Instances
 
-The set of valid element names in any single file is:
-
-```
-{ built-in element names }
-  ∪ { import aliases }
-  ∪ { local <def name="..."> declarations }
-```
-
-Any element whose name is outside this set is a parse error with a
-helpful diagnostic listing nearby valid names.
-
-### 4.3 Reserved built-in element names
-
-For CADML 0.3, the following 31 names are reserved and cannot be used as
-import aliases or `<def>` names (0.3 added attributes, not elements — the
-set is unchanged from 0.2):
-
-**Structural (9):**
-`part`, `def`, `assembly`, `connect`, `port`, `group`, `script`, `for`, `svg`
-
-**2D primitives (4):**
-`circle`, `rect`, `path`, `sketch`
-
-**2D-to-3D (5):**
-`extrude`, `revolve`, `sweep`, `loft`, `helix`
-
-**Mesh import (1):**
-`stl` *(reserved since 0.2 — files declaring `version 0.1` may still use
-the name; see §15.2)*
-
-**Booleans + hull (4):**
-`union`, `difference`, `intersect`, `hull`
-
-**Modifiers (5):**
-`fillet`, `chamfer`, `shell`, `cut`, `pattern`
-
-**Flat-output (3):**
-`param`, `sources`, `source`
-
-**Implementation status of reserved built-ins**: every element name
-in the table above is implemented and produces geometry today. Earlier
-revisions of this spec carried a "reserved-but-deferred" note for
-`<sweep>`, `<helix>`, and `<loft>`; all three have since landed.
-
-The reserved set is pinned to the spec version declared in the file's
-frontmatter. A spec version adding new built-ins does not retroactively
-break files declaring an older version — this happened in 0.2, when
-`stl` joined the reserved set: files declaring `version 0.1` keep the
-30-name 0.1 reserved set (so `stl` remains usable as a def or alias
-name there), while `version 0.2` and `version 0.3` files see all 31
-names reserved. Version pinning also covers *attributes*: the `texture*`
-attributes of §5.1 are 0.3 vocabulary, and a document declaring an
-older version that uses them is rejected with a "bump the `version`"
-error rather than having them silently ignored.
-
-### 4.4 Collision rule
-
-Within a single file, every name in `{built-ins} ∪ {imports} ∪ {<def>s}`
-must be unique. Collisions produce a parse error pointing at both the
-declaring locations.
-
-### 4.5 Element instantiation
-
-Any name in the file's vocabulary can be written as an XML element:
-
-```xml
-<extrude height="10"><circle r="5"/></extrude>     <!-- built-in -->
-<bolt length="20"/>                                  <!-- import alias with param override -->
-<blade/>                                             <!-- local def, used as inline geometry -->
-```
-
-The parser treats them uniformly. Resolution to either a built-in handler,
-an imported file's `<part>`/`<assembly>`, or a local `<def>` happens at
-compile time.
-
-Attributes on instance elements (imports and defs) follow this rule:
-
-- `id`, `at`, `port` are reserved structural attributes (Section 6).
-- Any other attribute is a **param override**, applied to the imported
-  part's `<param>`s — or, when the instance refers to a local `<def>`,
-  to the def's `<param>` children (per §5.1, defs may declare params).
-  Override names that don't match any declared param produce a
-  compile-time error so typos like `<my-hole d="3"/>` against a def
-  declaring `diameter` surface immediately instead of being silently
-  ignored.
-
-For example, `<bolt length="20" d="8"/>` overrides the imported bolt's
-`length` and `d` params for this instance only.
+`<bolt/>` draws the def or import `bolt`. Attributes set its params
+(§6.7), except `id`, `at` and `port`, which place it in an assembly (§6).
 
 ### 4.6 Element attributes
 
-All attribute values are strings in XML. They are parsed by type as
-declared in the element's schema (Section 5):
+| Type | Written as |
+|---|---|
+| Number | A literal, or one `{expression}` with an optional sign before it |
+| Vector | Three numbers separated by spaces, or an axis alias (§7.4) |
+| Path data | [SVG path data](svg-subset.md) in which numbers may be expressions, or an expression that returns the text |
+| Transform | Below |
+| Selector | §13 |
+| File | A path, read like an `import` (§3.4) |
+| Boolean | `true` or `false` |
 
-- **Numeric** (`number`, `expr`): a literal or `{expression}`.
-- **Vector** (`point2d`, `point3d`, `vector3d`): three space-separated
-  numbers, OR a single axis alias (`+x`, `-z`), OR `{expression}`
-  returning a vector.
-- **String / enum**: literal text matching the spec.
-- **Path data**: SVG path string OR `{expression}` returning a string.
-- **Transform**: SVG-like transform chain.
-- **Selector**: a CADML selector expression (Section 13).
-- **Asset path**: a relative file path resolved against the authoring
-  file exactly like an `import` (§6.1) — `<stl src>`, `texture`.
+An attribute the element does not have, a required one that is missing
+or empty, and a value of another type are errors. In a number, `10mm`,
+`1,5`, `2 3`, `{w}{w}` and `{w}5` are such errors, wherever it stands:
+an attribute, a `param` line, a value passed to an instance or to
+`--param`, a value of `<for>`. An older file is read as before, with a
+warning.
 
----
+**An element that stands where it is not read is an error** that says
+where it belongs: a 2D shape directly in a part, group or boolean, a
+`<sketch>` outside a `<loft>`, a `<port>` inside an `<extrude>`,
+anything inside a `<rect>`, a `<def>`, `<script>` or `<assembly>` that
+is not at the top level.
 
-## 5. Built-in Element Reference
+#### Transforms
 
-Notation: `[attr]` = optional attribute. Default values shown after `=`.
+`transform` on a `<group>` is one or more of these, separated by spaces:
 
-### 5.1 Structural
+| Operation | Meaning |
+|---|---|
+| `translate(x, y, z)` | Move |
+| `rotate(deg, ax, ay, az)` | Turn about the axis `(ax, ay, az)` through the origin, right-handed |
+| `scale(sx, sy, sz)` | Scale about the origin; no factor may be 0 |
+| `mirror(nx, ny, nz)` | Reflect in the plane through the origin with that normal |
+
+Each takes exactly the arguments shown, numbers or expressions in braces:
+`rotate(90)`, `translate(x, y)` and `rotate(90, x)` are errors. Arguments
+may be separated by spaces instead of commas.
+
+The rightmost operation is applied first:
+`translate(10, 0, 0) rotate(90, 0, 0, 1)` turns the child about the
+origin and then moves it.
+
+## 5. Elements
+
+In the headings, `[attr=value]` is an optional attribute with its
+default.
+
+### 5.1 Structure
 
 #### `<part [name=""] [color=""] [texture=""] [texture-scale=""]>`
 
-A renderable solid body. Contains primitives, booleans, modifiers, transforms,
-ports, and bare instances (named imports or local-def references without
-`at`/`port` attributes — used for inline geometry composition).
+A solid, exported by the file. Its children (solids, groups, instances)
+are joined; `<port>`s may stand among them. A part that holds no geometry
+is an error, and so is an `<assembly>` without an instance.
 
-Appears as a file's top-level export. A file may declare **one or more**
-top-level `<part>` elements (§2.2); each becomes a separately-named output
-part with its own colour. `<part>` never appears inside `<assembly>` —
-assemblies contain instances, not parts.
+`color` is `#RRGGBB`, `#RGB` or one of `aqua`/`cyan`, `black`, `blue`,
+`fuchsia`/`magenta`, `gray`/`grey`, `green`, `lime`, `maroon`, `navy`,
+`olive`, `orange`, `purple`, `red`, `silver`, `teal`, `white`, `yellow`,
+in any case. Anything else is an error.
 
-The `color` attribute accepts:
-- `#RRGGBB` or `#RGB` hex (case-insensitive; the short form doubles each nibble);
-- a CSS Level 1 color name plus `orange` (case-insensitive): `aqua`, `black`,
-  `blue`, `fuchsia`, `gray`, `green`, `lime`, `maroon`, `navy`, `olive`,
-  `orange`, `purple`, `red`, `silver`, `teal`, `white`, `yellow`. Aliases:
-  `cyan` = `aqua`, `magenta` = `fuchsia`, `grey` = `gray`.
+`texture` is a `.png`, `.jpg` or `.jpeg` file, PNG or JPEG by content,
+that a viewer lays over every face, repeated every `texture-scale`
+document units. Without `texture-scale` the image fits once across the
+part's largest extent. It is appearance only: it wins over `color` where
+it is shown, and changes no geometry, check or export. In compiled
+output the image is embedded, as `texture-data` (base64) and
+`texture-type` (`image/png` or `image/jpeg`); a file may also be written
+that way. Both forms at once, `texture-data` without `texture-type`, and
+a type or scale without an image are errors in every version.
 
-An unrecognised name or malformed hex string is treated as "no color"; the
-renderer falls back to its hash-palette default rather than hard-erroring.
+Meshes carry no texture coordinates. A viewer projects the image by
+position and normal (triplanar). A body with two textures is two parts.
 
-**Textures** *(since 0.3)*. A part may carry an image that the renderer
-maps over every face of the solid — the picture counterpart of `color`
-(grass, brick, brushed metal, wood grain). Textures are appearance only:
-they never change geometry, mass properties, exports, or checks, and a
-consumer that cannot show them falls back to `color`. When both are set,
-the texture wins where it is supported.
+#### `<def name="" [color=""] [texture=""] [texture-scale=""]>`
 
-| Attribute | Type | Default | Meaning |
-|---|---|---|---|
-| `texture` | asset path | — | A `.png` or `.jpg`/`.jpeg` file, resolved relative to the document like an `import` (authoring form) |
-| `texture-data` | string | — | The image bytes embedded as base64 (self-contained / flat form; what `texture` compiles to) |
-| `texture-type` | enum | derived | MIME type of `texture-data`: `image/png` or `image/jpeg`. Derived from the file extension when the compiler lowers `texture`; required when `texture-data` is hand-authored |
-| `texture-scale` | number expr | engine default | Size, in document units, of one texture tile on the surface. Unset: the part's largest bounding-box extent, so the image tiles once across the part |
+A reusable solid, at the top level, drawn by `<name/>` in this file only.
+It holds what a part holds, and `<param>`s. A def with ports can be
+placed in an `<assembly>` of its file. A def is a solid: it cannot stand
+in for the 2D profile of an `<extrude>`.
 
-The image comes from exactly one source (`texture` *or* `texture-data`).
-The compiler reads `texture` and lowers it to `texture-data` +
-`texture-type`, so the flat document is self-contained and the engine
-never reads the filesystem; absolute paths, paths escaping the project
-root, unsupported formats, and images over the implementation's size
-cap are compile errors. `texture-type` or `texture-scale` without an
-image is a schema error.
+A part without a colour or texture of its own takes that of the first
+instance in it that has one.
 
-CADML meshes carry **no texture coordinates** — CSG output has no natural
-parameterisation — so the mapping is defined by the renderer, not the
-document: a conforming renderer applies the image with a projection that
-depends only on surface position and normal (the reference consumers use
-**triplanar** mapping: `uv = surface_coord / texture-scale` on the
-dominant axis of the face normal, blended across axes). The engine's
-contract is to deliver the decoded image bytes, the MIME type, and the
-resolved tile size per part. Per-face textures, UV atlases, and
-material properties beyond the image (roughness, metalness, normal
-maps) are not in 0.3; a body that needs two textures is two parts.
+#### `<param name="" value="" [min=""] [max=""]>`
 
-```xml
-<part name="lawn" color="#4a7a2e" texture="grass.png" texture-scale="250">
-  <extrude height="20"><rect width="2000" height="1500"/></extrude>
-</part>
+A param of the `<def>` around it. `value` is the default, an expression
+over the def's params above it and the file's params. `min` and `max` are
+as in §3.5.
+
 ```
+version 0.4
 
-Children:
-- Any geometry-producing elements (primitives, booleans, modifiers,
-  transforms via `<group>`).
-- Zero or more `<port>` elements.
-- Zero or more bare instance elements (`<X/>` for any X in the file's
-  vocabulary, *without* `at`/`port` — used as inline geometry).
+param plate-t = 6
 
-#### `<def name="">`
+<def name="hole">
+  <param name="r" value="3" min="1" max="10"/>
+  <extrude height="{plate-t + 2}"><circle r="{r}"/></extrude>
+</def>
 
-A named geometry block. Two distinct uses:
-
-- **In authoring CADML (`.cadml`)**: a file-private helper. Cannot have a
-  `<port>` child (anything with ports is a part — extract to its own file).
-  Cannot appear inside another `<def>`. Used by `<X/>` (where `X = name`)
-  within the same file only. May contain bare instance references
-  (imported parts or other local defs without `at`/`port`) as inline
-  geometry.
-
-- **In flat CADML (`.fcadml`)**: any reusable geometry block. Imported
-  `<part>` declarations from other files become `<def>`s after compilation,
-  so flat-`<def>`s *do* carry `<port>` children when they originated from
-  imported parts. The compiler hoists all defs (local helpers + imported
-  parts) into a single namespace. The imported part's `color` and
-  `texture*` attributes (§5.1) are preserved on the def; a host `<part>`
-  that declares none of its own inherits them from the first instanced
-  def that carries them.
-
-Children (authoring): any geometry-producing elements except `<port>`,
-plus bare instance references (`<X/>` without `at`/`port`), plus
-`<param>` declarations to give the def parameterised dimensions
-(reachable from instance refs via `<my-def attr="value"/>` param
-overrides — see `examples/mitered-frame/` for the canonical pattern).
-Children (flat): any geometry-producing elements including `<port>`,
-`<param>`, and bare instances.
-
-#### `<assembly [name=""]>`
-
-A composition of instances. The file's export when the file declares matings
-between imported parts. An `<assembly>` may only appear as the file's
-top-level export.
-
-Children:
-
-- Zero or more **instance elements**: `<X/>` where `X` names an imported
-  `.cadml` file's `<part>`/`<assembly>`. Each instance may carry
-  `at`/`port` attributes to establish a mate to its parent, an `id` for
-  cross-referencing from `<connect>`, and any number of param-override
-  attributes (Section 6.7).
-- Zero or more `<connect>` elements for cross-cutting (graph) connections.
-
-Local `<def>` references cannot appear as instances inside an `<assembly>`
-because defs have no ports (they cannot mate). To compose multiple parts,
-each must live in its own `.cadml` file and be imported.
-
-Bare instances (without `at`/`port`) at the top level of an `<assembly>`
-are allowed — they are placed at identity and form a forest of
-unconnected sub-trees.
-
-#### `<connect a="<id>.<port>" b="<id>.<port>" [allow-interference="true"]/>`
-
-Cross-cutting mate constraint. Used inside `<assembly>` when nested
-`at`/`port` syntax can't express a multi-edge graph (e.g., a bolt mating
-both plates in a sandwich). Most assemblies don't need it.
-
-`allow-interference="true"` opts the connected pair out of `cadml_check`
-interference reports. Use for legitimate-overlap mates (a screw biting
-into a plate, a press-fit pin in a hole). The flag accepts only the
-literal string `"true"`; absent or any other value leaves the pair
-subject to the default check.
-
-#### `<port name="" position="" normal="" [up=""]>`
-
-Connection-point metadata on a part. Survives compilation into `.fcadml`.
-Has no geometric effect — purely declarative.
-
-| Attr | Type | Default | Description |
-|---|---|---|---|
-| `name` | string | required | Unique within the part |
-| `position` | point3d expr | required | Location in part-local coords |
-| `normal` | vector3d expr | required | Outward-facing unit vector |
-| `up` | vector3d expr | derived | Resolves rotational ambiguity |
-
-#### `<group [transform=""] [color=""]>`
-
-Grouping + coordinate transform inheritance. Children inherit the group's
-transform (composed with their own) and color (unless overridden).
-
-The `color` attribute (also valid on `<part>` and `<def>`) accepts:
-
-- 6-digit hex with hash: `#RRGGBB` (e.g., `#4A4A4A`)
-- 3-digit hex with hash: `#RGB` (shorthand for `#RRGGBB`, e.g., `#4AB` =
-  `#44AABB`)
-
-Other formats (named colors, RGBA, HSL) are **not** supported in 0.3.
-Alpha is always 1.0; transparency is a renderer concern, not a CADML
-attribute.
-
-#### `<svg>`
-
-Coordinate-frame wrapper for **pasted SVG content**. Inside `<svg>`, child
-geometry is interpreted with SVG's y-down convention; the engine applies
-`scale(1, -1, 1)` to descendant geometry so a snippet copied out of an SVG
-file (Inkscape, Figma, hand-authored, generated) renders right-side-up in
-CADML's y-up world.
-
-Two mechanisms handle the y-down → y-up conversion:
-
-1. **Engine-level winding canonicalisation** — every polygon entering an
-   `<extrude>` or `<revolve>` (whether via `<path>`, `<rect>`, `<circle>`)
-   is checked for orientation; CW polygons are reversed in place to CCW
-   before the cap triangulator and side-face emitter run. SVG paths are
-   typically CW in CADML's math coordinates (because the y-axis flip
-   reverses winding direction), so this canonicalisation is what keeps
-   SVG-pasted polygons valid even if their author thought CCW.
-2. **Negative-determinant winding flip** in the transform application —
-   when a transform reverses orientation (a y-flip qualifies, as do
-   `scale(-1, 1, 1)` and `mirror(...)`), every triangle's winding is
-   flipped post-transform so faces stay outward.
-
-Together, an `<svg>` block keeps face winding consistent through the y-flip
-without the author needing to think about it.
-
-`<svg>` carries no authored attributes today. Future revisions may add
-`viewBox` for SVG-coordinate-to-mm mapping and import-time attribute
-mapping (e.g., `fill` → `<part color>`); the current minimal form is
-forward-compatible with those additions. Nested `<svg>` composes naturally:
-two y-flips compose to identity, so an `<svg>` inside another `<svg>`
-renders in the original CADML orientation.
-
-```xml
-<part name="logo-plate" color="#888888">
+<part name="plate">
   <difference>
-    <extrude height="2"><rect width="100" height="60"/></extrude>
-    <svg>
-      <!-- Coordinates as you'd write them in an SVG file. -->
-      <group transform="translate(0, 0, -1)">
-        <extrude height="4">
-          <path d="M 20,15 L 80,15 80,45 20,45 Z"/>
-        </extrude>
-      </group>
-    </svg>
+    <extrude height="{plate-t}"><rect x="-20" y="-10" width="40" height="20"/></extrude>
+    <group transform="translate(-10, 0, -1)"><hole/></group>
+    <group transform="translate( 10, 0, -1)"><hole r="5"/></group>
   </difference>
 </part>
 ```
 
+#### `<assembly [name=""]>`
+
+Instances of imported parts and local defs, placed by their ports (§6).
+It stands at the top level of a file and compiles to **one part**: the
+instances become groups in it and keep no colour of their own. For bodies
+with their own colour or mesh, write several `<part>`s.
+
+It may hold instances, `<connect>`, and `<for>`, `<pattern>` and
+`<group transform>` around instances. An instance directly in a `<for>`
+may mate like one written out. One inside a `<group transform>` or a
+`<pattern>` is placed by it: a mate on it or on its children is an error.
+Anything else in an assembly, such as an `<extrude>`, is an error.
+
+An `id` is unique in its assembly. Without one, an instance is known by
+its element name, with `#2`, `#3`, … for further ones.
+
+#### `<connect a="<id>.<port>" b="<id>.<port>" [allow-interference="true"]>`
+
+A mate between two instances of an assembly (§6.5).
+`allow-interference="true"` lets the two share volume in the eyes of
+`cadmlcheck`: a screw in a plate, a press fit. `false` is the default.
+
+#### `<port name="" position="" normal="" [up=""]>`
+
+A mating point on a part or def. It builds nothing.
+
+| Attribute | Meaning |
+|---|---|
+| `position` | Where it is, in the part's coordinates |
+| `normal` | The direction out of the part; not `0 0 0` |
+| `up` | A direction in the port's face, which fixes how a mated part is turned about the normal. Not `0 0 0` and not along the normal. Default: `+z` laid into the face, or `+y` when the normal runs along z |
+
+#### `<group [transform=""] [color=""]>`
+
+Moves its children (§4.6) and gives a colour, written as on a `<part>`,
+to those that have none.
+
+#### `<svg>`
+
+Flips y (`scale(1, -1, 1)`) for its content (so one inside another flips
+it back), so that path data copied
+from an SVG file, whose y axis points down, comes out the right way up.
+Profiles inside it may be drawn clockwise without a warning.
+
+```xml
+<svg>
+  <extrude height="4"><path d="M 20,15 L 80,15 80,45 20,45 Z"/></extrude>
+</svg>
+```
+
 #### `<script lang="lua">`
 
-Inline Lua source. May appear at any top-level position; multiple `<script>`
-blocks share one Lua state per file.
+Lua functions for the expressions of this file (§8.4). All scripts of a
+file share their globals. The content is XML text: wrap it in
+`<![CDATA[ ... ]]>` when it holds `<`, `>` or `&`.
 
-Content is parsed as XML text. **If the script body contains `<`, `>`, or
-`&` characters (e.g. Lua comparison operators), wrap it in a CDATA
-section**:
-
-```xml
-<script lang="lua"><![CDATA[
-  for i = 0, n do
-    if i < 5 then ... end
-  end
-]]></script>
-```
-
-(Treating `<script>` content as raw text per HTML's convention is on the
-0.3+ roadmap. Until then, the standard XML escaping rule applies.)
-
-Attributes: `lang="lua"` (only `lua` supported in 0.3).
-
-#### `<for>` (authoring-only; compiled away)
-
-Iteration construct. Two forms:
+#### `<for>`
 
 ```xml
-<for var="i" from="0" to="10" steps="11">    <!-- uniform range, 11 values -->
-  ...
-</for>
-
-<for var="c" values="nw ne sw se">           <!-- explicit values, 4 iterations -->
-  ...
-</for>
+<for var="i" from="0" to="10" steps="11"> ... </for>
+<for var="x" values="-20 0 {w / 2}"> ... </for>
 ```
 
-The loop variable is available as `{var}` in any expression inside the loop
-body. The compiler unrolls each iteration into literal sibling elements
-before assembly compilation.
+Repeats its children with `{i}` set. `steps` is the **number of values**,
+evenly spaced from `from` to `to`, both included; with one step the value
+is `from`. It is a whole number from 1 to 100 000.
 
-The loop variable **must not shadow a frontmatter param** in the
-enclosing document. Substitution into the loop body is textual, so a
-`<for var="r">` inside a file that also declares `param r` would
-silently capture the param. The bundler rejects this with a
-`Composition` error pointing at both the loop and the shadowed param;
-rename one of them.
+`values` is a list separated by spaces. Each value is a number, a name,
+or an expression in braces, and is put in as one value: with `{a + b}`,
+`{x * 2}` is twice the sum. Spaces inside braces do not split. In an
+older file a value is pasted in as text, with a warning where that gives
+another result.
+
+A loop has either `values` or `from`, `to` and `steps`. The bounds are
+literals or expressions over params and the variables of loops around it.
+A script call cannot stand there: give it to a param.
+
+`{i}` is available in every expression in the body, and as part of an
+`id`, `at` or `port`: `id="b{i}" at="b{i - 1}.end"`. There, arithmetic
+must give a whole number. The variable must not have the name of a file
+param, an error in every version. Inside a loop with the same variable,
+the inner one is meant.
 
 ### 5.2 2D primitives
 
 #### `<circle [cx=0] [cy=0] r="" [segments=""]>`
 
-Circle in the current sketch plane. `r` is required; `cx`, `cy` default to 0.
+`segments` is the number of sides, a whole number from 3 to 4096:
+`segments="6"` is a hexagon. Without it the engine chooses:
 
-`segments` controls the polygonal tessellation. When omitted (the
-common case), the engine picks an **adaptive** count: the chord-to-arc
-sagitta stays below 0.005 document units, with the result clamped to `[8, 256]`.
-That tolerance keeps cylindrical surfaces visually smooth at typical
-viewer zoom levels (an M8 shank at r=4 mm gets ~64 segments) while
-preventing huge flanges from saturating the budget (a 100 mm bore
-tops out at the 256 clamp). Pass an explicit positive integer to
-override — `segments="6"` makes a hexagon, `segments="32"` forces
-the lighter faceting used in older revisions for reproducible tests.
+**Curve accuracy.** Every curve is cut into straight pieces that stay
+within **0.005 mm** of it, whatever the `units`: circles, rounded
+corners, arcs and Bezier curves, fillets, the turn of a `<revolve>` and a
+`<sweep>`. The corners lie on the true curve, so a round hole is a little
+narrower than drawn and so is a pin. How faces are split into triangles
+is left to the implementation, within this accuracy. A full turn has a multiple of four
+sides, from 8 to 1024; curves of one radius get the same.
+
+A document older than 0.4 keeps its facets: 0.005 *document units* for
+circles (8 to 256 sides) and paths, 8 steps to a rounded corner, 4 to a
+quarter turn of a fillet, 32 to a turn of a `<revolve>` or `<sweep>`.
 
 #### `<rect [x=0] [y=0] width="" height="" [rx=0] [ry=rx]>`
 
-Axis-aligned rectangle. `width` and `height` required.
+Covers `x` to `x + width` and `y` to `y + height`. To centre it, write
+`x="{-w / 2}" y="{-d / 2}"`. `rx` and `ry` round the corners; each is
+limited to half the side it lies along.
+
+Widths, heights and radii must be greater than 0; `rx` and `ry` may be 0.
 
 #### `<path d="">`
 
-Arbitrary 2D profile via SVG path data. Must close with `Z`. Supported
-commands (see [`svg-subset.md`](svg-subset.md) for the full grammar):
-`M` (move), `L` (line), `H` / `V` (horizontal / vertical line),
-`C` / `S` (cubic Bezier with optional smooth continuation), `Q` / `T`
-(quadratic Bezier with optional smooth continuation), `A` (arc),
-`Z` (close). Lowercase variants of every command are supported as the
-relative-coordinate form.
+An outline in [SVG path data](svg-subset.md). End each outline with `Z`.
+An outline inside another is a hole. Outlines must not cross themselves
+or each other, and none may be drawn twice. `<sweep>`, `<shell>` and `<loft>` take a single outline.
 
 #### `<sketch [plane=xy] [origin="0 0 0"] [rotation=0] [normal=""]>`
 
-A 2D drawing plane positioned in 3D space. Used to (a) wrap a 2D
-primitive that needs explicit plane orientation (otherwise the
-primitive defaults to the XY plane), and (b) supply each
-cross-section to `<loft>` (see §5.3).
+A cross-section of a `<loft>`: one 2D primitive placed in space.
 
-| Attr | Type | Default | Description |
+| Attribute | Meaning |
+|---|---|
+| `plane` | `xy`, `xz` or `yz` |
+| `origin` | Where the profile's `(0, 0)` lands |
+| `rotation` | Turn of the profile about the plane's normal, in degrees, counter-clockwise seen from the tip of the normal |
+| `normal` | A normal in place of the one `plane` gives |
+
+A profile point `(px, py)` lands at `origin + px·right + py·up`, with
+`right = up × normal`:
+
+| `plane` | normal | `right` (profile x) | `up` (profile y) |
 |---|---|---|---|
-| `plane` | enum | `xy` | One of `xy`, `xz`, `yz` |
-| `origin` | point3d expr | `0 0 0` | Plane origin in world coords |
-| `rotation` | number expr (deg) | `0` | Rotation around the plane normal |
-| `normal` | vector3d expr | derived from `plane` | Override the plane normal explicitly |
+| `xy` | `+z` | `+x` | `+y` |
+| `xz` | `+y` | `−x` | `+z` |
+| `yz` | `+x` | `+y` | `+z` |
 
-When `normal` is given, it overrides the implicit normal from `plane`.
-The sketch's local frame is computed as `right = up × normal`, where
-`up` is derived as follows:
+With `normal`, `up` is the `up` of `plane` (so `+y` unless `plane` is
+written too), laid into the new plane. When nothing is left of it, `+z`
+is used for `xy` and `+y` for the others. `<sketch normal="+x">` has
+`up = +y` and `right = −z`.
 
-- If `plane="xy"`: `up` = `+y`.
-- If `plane="xz"`: `up` = `+z`.
-- If `plane="yz"`: `up` = `+z`.
-- If `normal` is given (overriding `plane`): `up` is the projection of
-  `+z` onto the plane perpendicular to `normal`. If `normal` is parallel
-  to `+z` (within tolerance), `up` falls back to `+y`.
+### 5.3 2D to 3D
 
-### 5.3 2D-to-3D
+`<extrude>`, `<revolve>` and `<sweep>` take their profile directly: one
+`<rect>`, `<circle>` or `<path>`, not in a `<sketch>`, `<group>` or
+`<for>`.
 
-#### `<extrude height="" [scale=1] [draft=0] [symmetric=false] [direction="+z"]>`
+#### `<extrude height="" [symmetric=false]>`
 
-Linearly extrude the contained 2D profile into 3D.
+From `z = 0` to `z = height`, or from `-height/2` to `+height/2` when
+`symmetric="true"`; `height` must be greater than 0. For another direction, turn it with a `<group>`; for
+a taper, use `<hull>` or `<loft>`.
 
-| Attr | Type | Default | Description |
-|---|---|---|---|
-| `height` | number expr | required | Distance to extrude |
-| `symmetric` | bool | `false` | If true, extrude `±height/2` from sketch plane |
+#### `<revolve axis="" [angle=360] [segments=""]>`
 
-Children: a 2D primitive (`<rect>`, `<circle>`, `<path>`) or a `<sketch>`.
+Turns the profile about the axis `x`, `y` or `z`. For `z` and `y` the
+profile is drawn as (distance from the axis, position along it), for `x`
+the other way round: (x, distance).
 
-**Reserved attributes — rejected in 0.3.** The following attribute
-names are reserved for a future release; the bundler and
-evaluator both reject them with a clear error so authoring tools
-cannot quietly produce wrong geometry.
+The profile must stay on one side of the axis; it may touch it.
 
-| Attr | Reserved for | Workaround |
-|---|---|---|
-| `scale` | End-cap scale factor (tapered extrude) | Use `<loft>` between two scaled profiles. |
-| `draft` | Draft angle (sidewall taper) | Use `<loft>` between an offset profile pair. |
-| `direction` | Extrusion direction overriding `+z` | Wrap the `<extrude>` in `<group transform="rotate(...)">`. |
-
-#### `<revolve axis="z" [angle=360]>`
-
-Rotate the contained 2D profile around an axis.
-
-| Attr | Type | Default | Description |
-|---|---|---|---|
-| `axis` | axis alias (`x`/`y`/`z`/`+x`/...) | required | Rotation axis |
-| `angle` | number expr (deg) | `360` | Rotation angle |
-
-Children: exactly one of:
-- A 2D primitive (`<rect>`, `<circle>`, `<path>`) — implicitly in the
-  XY plane.
-- A `<sketch>` containing a 2D primitive — for explicit plane control.
+`angle` is from -360 to 360 and not 0. A partial turn about z starts at
+`+x` and turns towards `+y`, about y from `+x` towards `-z`, about x from
+`+y` towards `+z`; `axis="-z"` turns the other way and keeps the profile
+upright. `segments` is the steps in a full turn, 3 to 4096.
 
 #### `<sweep>`
 
-Translate a 2D profile along a guide curve. The 2D profile is placed at
-each sample frame using the **axis-perpendicular** convention:
-`profile.x` maps to the outward radial direction (away from the helix
-axis) and `profile.y` maps to `+Z` (the helix axis). This is the
-standard convention for thread modeling — the cross-section stays
-parallel to the helix axis at every step, so a triangular thread
-profile produces a clean spiral groove.
+One profile with a single outline, and one `<helix>`, in any order. The
+profile stays parallel to the helix's axis: its x points away from the
+axis, its y along `+z`, and its `(0, 0)` runs along the helix.
 
-Children: exactly two, in any order:
-1. A 2D primitive (`<rect>`, `<circle>`, `<path>`) or a `<sketch>`
-   (the profile to sweep).
-2. A `<helix>` (the guide curve).
-
-#### `<loft>`
-
-Polyhedral interpolation between cross-sections — ruled surfaces between
-consecutive `<sketch>` sections, ear-clipped caps at the ends.
-
-Children: two or more `<sketch>` elements (cross-sections), in order from
-start to end. Each `<sketch>` contains exactly one 2D primitive. The
-`plane`, `origin`, `rotation`, and `normal` attributes on each `<sketch>`
-position the section in 3D space (see §5.2).
-
-**Vertex-count constraint**: all sections must produce the same number of
-2D-tessellated vertices. The ruled side surface pairs corresponding vertex
-indices ring-to-ring, so a square at one section and a circle at another
-would require either resampling (not currently implemented) or an explicit
-matching mode. Mismatched counts produce a warning and an empty mesh.
-
-For 2-section convex lofts (the most common case), `<hull>` is often
-simpler — wrap two thin extrudes at different z heights and `<hull>` them.
-Use `<loft>` when you need a faceted multi-section surface with controlled
-cross-sections at intermediate stations (compressor blades, tapered
-airfoils, etc.).
+The turns must not run into each other: a profile taller than `pitch` is
+an error, and so is one of just that height, unless it meets the next
+turn only in a point, as a triangle does. With a `taper` that moves each
+turn clear of the last, neither applies. A taper that carries the profile
+through the axis is an error.
 
 #### `<helix radius="" pitch="" turns="" [taper=0] [direction="ccw"]>`
 
-A helical guide curve, only meaningful as a child of `<sweep>`. The
-helix is parameterised in the engine as:
+The curve of a `<sweep>`, about the z axis; an error anywhere else.
 
 ```
-x(t) = (radius + taper * t) * cos(2π * t * dir)
-y(t) = (radius + taper * t) * sin(2π * t * dir)
-z(t) = pitch * t,           t ∈ [0, turns]
+x(t) = (radius + taper·t) · cos(2π·t)
+y(t) = (radius + taper·t) · sin(2π·t)       negated for direction="cw"
+z(t) = pitch·t                              t from 0 to turns
 ```
 
-where `dir` is `+1` for `ccw` and `-1` for `cw`. A standalone
-`<helix>` (not inside a `<sweep>`) produces no geometry; the engine
-emits a warning.
+It starts at `(radius, 0, 0)`. `ccw` gives a right-hand thread. `taper`
+is the change of radius in one turn. `radius` and `turns` must be greater
+than 0, `turns` at most 10 000, `pitch` not 0.
 
-| Attr | Type | Default | Description |
-|---|---|---|---|
-| `radius` | number expr | required | Helix radius (must be > 0) |
-| `pitch` | number expr | required | Distance per turn along axis (cannot be 0; use `<revolve>` for a planar arc) |
-| `turns` | number expr | required | Number of turns (must be > 0) |
-| `taper` | number expr | `0` | Per-turn radius change (positive = expanding spiral) |
-| `direction` | enum | `ccw` | `ccw` or `cw` |
+#### `<loft>`
 
-### 5.4 Mesh import
+Joins two or more `<sketch>`es in order with flat-sided surfaces and caps
+the ends. Point `i` of one section is joined to point `i` of the next, so
+all sections must have the same number of points. For two convex sections
+`<hull>` is simpler.
 
-`<stl>` imports a triangle mesh from an STL blob and welds it into a solid
-that composes with the booleans (§5.5) and hull like any other 3D leaf — no
-special-casing. Available since spec version **0.2**: a document using
-`<stl>` must declare `version 0.2` (in `version 0.1` files the name is
-not reserved — §15.2). It is the mesh-native counterpart to importing a B-rep
-model: take an existing part and edit it with CSG.
+### 5.4 `<stl src="">`
 
-The mesh comes from exactly one source:
+A triangle mesh as a solid. The file, a binary or ASCII `.stl`, is read in the
+document's units; its normals are ignored. At most 1 000 000 triangles.
+In compiled output the bytes are embedded as `data`, with
+`encoding="base64"`; a file may be written that way too. `src` and
+`data` together, or neither, is an error in every version.
 
-- **`src`** — a path to an `.stl` file, resolved relative to the document
-  the same way an `import` is (§6.1). This is the authoring form; it keeps
-  the source lean. The bundler reads the file and lowers it to the `data`
-  form below, so the flat document is self-contained and the engine never
-  reads from the filesystem. Absolute paths, and paths that escape the
-  project root, are rejected.
-- **`data`** — the STL bytes embedded directly, encoded per `encoding`.
-  This is the self-contained / single-file form (and what `src` compiles
-  to). `base64` is the only encoding in 0.3.
+A mesh that is not closed is used as it is, with a warning. A triangle
+that is there twice is dropped, with a warning. Nothing else is
+repaired.
 
-Both binary and ASCII STL are accepted; per-facet normals are ignored and
-recomputed from geometry. On import the mesh is passed through the CSG
-kernel's vertex merge so a clean, watertight STL becomes a valid
-2-manifold. If the merged mesh is **not** a valid manifold (holes,
-non-manifold edges, inconsistent winding — common in scans) the engine
-reports it as an evaluation diagnostic with the node's source location and
-still yields the best-effort mesh; it does **not** attempt repair.
-
-STL is unitless and carries no placement — position and scale the imported
-mesh with an enclosing `<group transform="…">` (§5.1), not a bespoke
-attribute.
-
-```xml
-<union>
-  <stl src="cube.stl"/>
-  <group transform="translate(10, 10, 10)">
-    <extrude height="20"><circle r="4"/></extrude>   <!-- a boss poking out -->
-  </group>
-</union>
-```
-
-| Attribute | Type | Default | Meaning |
-|---|---|---|---|
-| `src` | path | — | `.stl` file, resolved relative to the document (authoring form) |
-| `data` | string | — | STL bytes embedded per `encoding` (self-contained form) |
-| `encoding` | enum | `base64` | Encoding of `data`; `base64` only in 0.3 |
-
-Intrinsic edits of the imported mesh itself (reshaping an existing feature)
-are out of scope for 0.3 — `<stl>` is a geometry source for compositing,
-not a mesh editor.
+An STL file has no unit. One that `cadmlstl` wrote holds millimetres
+(§15.4), so in a file with other `units` put it in a `<group>` that
+scales it: `scale({1 / 25.4}, {1 / 25.4}, {1 / 25.4})` for `units in`.
 
 ### 5.5 Booleans
 
-#### `<union>`
-
-Merge children into a single solid. Children: two or more geometry-producing
-elements.
-
-#### `<difference>`
-
-Subtract subsequent children from the first.
-
-When using `<difference>`, the cutting geometry **must** extend beyond the
-target's surface by at least 1 mm on each cut side. Coplanar faces cause
-boolean failures. The convention is to declare `<param name="overshoot"
-value="1"/>` and use it consistently in cutter geometry. Failure to
-overshoot is a runtime CSG error, not a parse error.
-
-#### `<intersect>`
-
-Keep only the volume common to all children.
-
-#### `<hull>`
-
-Convex hull of one or more 3D-producing children. The classic use is to
-express a 2-section convex loft (e.g. circular base blending into a square
-top): wrap two thin `<extrude>`s positioned at different z heights and
-`<hull>` them.
-
-Children: one or more geometry-producing elements. With one child the hull
-of that single solid is returned (useful for hulling around protrusions);
-with multiple children the hull spans them all.
-
-Implemented via the underlying CSG library's hull operation; non-manifold or
-degenerate inputs produce a warning and an empty mesh.
+- **`<union>`** joins its children. Pieces that do not touch stay
+  separate pieces of one part, which `cadmlcheck` reports. Let pieces
+  that belong together overlap: whether solids that only touch are joined
+  is left to rounding, and a sheet of no thickness can stay between them.
+- **`<difference>`** takes the other children away from the first. Let a
+  cutter reach past the surface it cuts through, by 1 mm or so: ending on
+  it can leave a skin. A cutter that misses is not reported. A part with
+  nothing left is an error.
+- **`<intersect>`** keeps what all children share.
+- **`<hull>`** is the convex hull of its children, one or more. Children
+  that lie in one plane are an error.
 
 ### 5.6 Modifiers
 
-#### `<fillet radius="" [select=all]>`
+§12 gives the exact behaviour.
 
-Round selected convex edges to the specified radius. Tier 1 only — input
-must satisfy the modifier predicate (Section 12.1) or the modifier errors.
+- **`<fillet radius="" [select=all]>`** rounds the edges of a convex
+  solid with flat faces.
+- **`<chamfer distance="" [select=all]>`** bevels them at 45 degrees. An
+  `angle` other than 45 is an error.
+- **`<shell thickness="" [open=""]>`** hollows the `<extrude>` of a
+  convex outline that is its direct child.
+- **`<cut face="" [type=""] [angle=""] [miter=""] [bevel=""]>`** cuts the
+  end of its first child at an angle (§12.5).
+- **`<pattern type="" count="" [axis=z] [spacing=""] [angle=360]>`**
+  copies its children (§12.6).
 
-#### `<chamfer distance="" [angle=45] [select=all]>`
-
-Bevel selected convex edges. Tier 1 only.
-
-#### `<shell thickness="" [open=""]>`
-
-Hollow a part by inset offset. Tier 1 only — input must be `<extrude>` of a
-convex 2D profile or `<revolve>` of a profile curve. Other inputs error.
-
-#### `<cut face="" type="" [angle=""] [miter=""] [bevel=""]>`
-
-Manufacturing cut on stock. Resolved at evaluation time (see §12.5);
-the element survives compilation unchanged.
-
-| Attr | Type | Description |
-|---|---|---|
-| `face` | enum (`start`/`end`) | Required. Which face of the target |
-| `type` | enum | Required. `miter`, `bevel`, `compound`, or empty for freeform |
-| `angle` | number expr (deg) | Single-axis cuts (`miter` or `bevel`) |
-| `miter` | number expr (deg) | Compound cuts only |
-| `bevel` | number expr (deg) | Compound cuts only |
-
-Children: target geometry (first child) + optional freeform cutting geometry
-(remaining children).
-
-The angle sign rule (in target's local coords):
-- Positive `angle` keeps the **-X edge** at the face position (for miter).
-- Negative `angle` keeps the **+X edge**.
-- For bevel: same logic along Y instead of X.
-
-#### `<pattern type="" count="" [axis=z] [spacing=""] [angle=360]>` (authoring-only; unrolled by compiler)
-
-Replicate child geometry. Lowered to N literal `<group transform="...">`
-siblings at compile time (Section 12.6).
-
-| `type` | Required attrs | Behavior |
-|---|---|---|
-| `linear` | `count`, `axis`, `spacing` | Linear array along axis |
-| `circular` | `count`, `axis`, `angle` | Circular array around axis |
-
----
-
-## 6. Composition (Authoring-only)
-
-These constructs appear only in `.cadml` files and are compiled away.
+## 6. Composition
 
 ### 6.1 Imports
 
-See Section 3.4. After import, the imported file's exported `<part>`/
-`<assembly>` is available as an element named after the alias.
+§3.4. An imported part is drawn by its alias.
 
-### 6.2 Where instance elements appear
+### 6.2 Two kinds of instance
 
-Instance elements come in two flavors:
+- A **bare instance**, without `at` and `port`, is drawn where it stands,
+  moved by the groups around it. It may stand anywhere a solid may.
+- A **mating instance**, with `at` and `port`, is placed by the compiler.
+  It may stand only in an `<assembly>`, an error in every version
+  elsewhere.
 
-| Flavor | Where allowed | Effect |
-|---|---|---|
-| **Mating instance** (with `at`/`port`) | Inside `<assembly>` only | Establishes a binary mate to the parent via the connect-solver |
-| **Bare instance** (no `at`/`port`) | Inside `<assembly>`, `<part>`, or `<def>` | Inlines the imported geometry at identity (or at the surrounding `<group transform>` if any) |
-
-Mating instances require the parent to expose ports, which `<assembly>`
-provides via its imports. Bare instances are geometry references; they
-work anywhere geometry is allowed.
-
-Examples:
-
-```xml
-<part>                                <!-- a part composed of imported sub-parts -->
-  <bracket/>                            <!-- inlined at identity -->
-  <group transform="translate(0, 0, 50)">
-    <plate/>                            <!-- inlined inside a transform -->
-  </group>
-</part>
-
-<def name="frame-corner">             <!-- a private helper using imports -->
-  <strut/>
-  <plate/>
-</def>
-
-<assembly>                            <!-- mating composition -->
-  <plate>
-    <bolt at="hole" port="head"/>     <!-- mating: bolt's head mates plate's hole -->
-  </plate>
-</assembly>
-```
-
-### 6.3 Assembly nesting
-
-Inside `<assembly>`, instance elements may use `at` and `port` attributes
-to declare a mate to the parent:
+### 6.3 Mates
 
 ```xml
 <assembly>
@@ -1061,35 +611,27 @@ to declare a mate to the parent:
 </assembly>
 ```
 
-| Attribute | Meaning |
-|---|---|
-| `at` | Port name on the parent element |
-| `port` | Port name on this element |
+`at` names a port of the parent, `port` one of the instance itself. The
+parent stays where it is. The child is moved and turned until the two
+ports are in one place, their normals point in opposite directions and
+their `up` directions agree.
 
-The two attributes together define a single binary mate: this element's
-`port` aligns face-to-face with the parent's `at` port. Each child of an
-instance establishes one mate; multiple children of the same instance
-establish multiple independent mates (star topology).
+So a bolt whose `head` port has `normal="-z"` sits on a plate's `+z` port
+without turning, and a part mated by a port with `normal="+z"` is turned
+over. A port without `up` gets a derived one (§5.1), which suits round
+parts.
 
-### 6.4 Sub-assembly port traversal
+Several children of one instance are placed independently. Outside an
+assembly an instance holds nothing: a child there is an error.
 
-When the parent is an imported `<assembly>` (a sub-assembly), `at` may
-reach into the sub-assembly's namespace:
+### 6.4 Into a sub-assembly
 
-```xml
-<bip>
-  <plate-top at="plate-bottom.top" port="bottom"/>
-</bip>
-```
+An imported assembly keeps its own mates. Ports inside it are reached by
+instance id, one dot for each level: `at="plate-bottom.top"` on a child
+of `<bip>` is the port `top` of the instance `plate-bottom` in `bip`. The
+same works in `port` and `<connect>`.
 
-`bip.plate-bottom.top` accesses the `top` port of `plate-bottom` *inside*
-the imported `bip` assembly. Dotted paths navigate one level per dot.
-
-### 6.5 `<connect>` for graph topology
-
-When tree nesting cannot express a multi-edge constraint (e.g., a bolt
-constrained by two plates), instances may carry `id` attributes and
-`<connect>` siblings explicitly reference them:
+### 6.5 Mates across the tree
 
 ```xml
 <assembly>
@@ -1101,1032 +643,573 @@ constrained by two plates), instances may carry `id` attributes and
 </assembly>
 ```
 
-`<connect>` is the escape hatch; nested `at`/`port` is the common path.
+A mating instance at the top level, like `pt`, begins its `at` with the
+id of the instance it mates to.
 
-### 6.6 Iteration
+A `<connect>` between two instances that are not joined yet places the
+second on the first. One between instances that are joined already is
+checked, and it is an error when it disagrees with the other mates.
+Instances that no mate joins to the rest stand at
+the origin, with a warning that lists them.
 
-`<for>` (Section 5.1) iterates an authoring-time loop. Compiler unrolls
-the loop into literal siblings before any other compilation pass.
+An `at`, `port` or `<connect>` that names an instance or port that does
+not exist, or mates an instance to itself, is an error in every version.
 
-### 6.7 Param overrides on instance elements
+### 6.6 Loops
 
-Attributes on an instance element are categorised into reserved structural
-attributes and param overrides:
+`<for>` and `<pattern>` are unrolled before mates are worked out.
 
-| Reserved structural attributes | Behavior |
-|---|---|
-| `id` | Names the instance for cross-references in `<connect>` |
-| `at` | Port name on the parent (mating only) |
-| `port` | Port name on this instance (mating only) |
+### 6.7 Values on an instance
 
-Any other attribute becomes a **param override**:
+Every attribute of an instance other than `id`, `at` and `port` sets the
+param of that name, of the imported file or the def:
+`<bolt length="20"/>`. A name the target does not declare, and a value
+outside its bounds, are errors in every version. Params worked out from
+that param follow it.
 
-```xml
-<bolt id="b1" at="hole" port="head" length="20" d="8"/>
-        ^      ^        ^           ^           ^
-        |      |        |           |           +---- param override
-        |      |        |           +---------- param override
-        |      |        +-------- structural
-        |      +------- structural
-        +------ structural
-```
+## 7. Expressions
 
-Param overrides are validated at compile time:
-- The override's name must match a `<param>` declared in the target
-  (the imported file's frontmatter `param`s for imported parts, or
-  the def's `<param>` children for local def references — see §5.1
-  for the def-param-declaration syntax).
-- The override value must satisfy the matched param's `(min, max)`
-  constraints.
-- Overrides whose name doesn't match any declared param produce a
-  compile-time error (catches typos like `<my-hole d="3"/>` against
-  a def that declared `diameter`).
-
----
-
-## 7. Expression Language
+The full rules are in [Expressions](expressions.md).
 
 ### 7.1 Syntax
 
-CADML expressions appear inside `{...}` in attribute values.
-
-```
-{name}              parameter reference
-{name * 2}          arithmetic
-{naca(c, t, 40)}    Lua function call
-{module.func(x)}    namespaced Lua function call (imported .lua module)
-```
-
-Bare numeric literals are also valid:
-```
-height="10"         literal
-height="{a + b}"    expression
-```
+`{name}`, `{a + b * 2}`, `{max(a, b)}`, `{module.func(x)}`. A plain
+number needs no braces. Functions: `sin`, `cos`, `tan` (of degrees),
+`asin`, `acos`, `atan2(y, x)` (in degrees), `sqrt`, `abs`, `floor`,
+`ceil`, `round`, `min(a, b)`, `max(a, b)`, `pow(a, b)`; constants `pi`
+and `tau`.
 
 ### 7.2 Operators
 
-| Operator | Meaning | Precedence |
-|---|---|---|
-| `()` | Grouping | highest |
-| `unary -` `unary +` | Sign | high |
-| `*` `/` `%` | Multiplicative | |
-| `+` `-` | Additive | |
+`+ - * / %`, a sign, and parentheses. There is no `^`, no comparison and
+no condition.
 
-The 0.3 expression grammar supports arithmetic (`+ - * / %`),
-parentheses, parameter references, and dotted-path Lua / native
-function calls. Comparison, logical, ternary, and exponentiation are
-not part of 0.2 — use a Lua helper for conditional logic. Example:
-`{my_module.choose(a, b, c)}` calling
-`function choose(a, b, c) if a > 0 then return b else return c end end`.
+**A hyphen between letters or digits is part of a name**: `{w-2}` is the
+name `w-2`. Subtract with spaces: `{w - 2}`. Other spaces inside braces
+mean nothing.
 
-### 7.3 References
+### 7.3 Names
 
-| Reference | Resolution |
-|---|---|
-| `name` | Frontmatter `param` declaration, or top-level Lua function from inline `<script>`, or loop variable from enclosing `<for>` |
-| `module.field` | Imported Lua module's exported function/value |
-| `module` | A `.cadml` import alias — error in expression context (use as element `<module/>` instead) |
-| `module.func()` | Lua module call (returns number/string/vector) |
+A name is a param of this file or of the def around it, the variable of a
+loop around it, `pi` or `tau`. `name(...)` is a built-in function, else
+one of the file's scripts; `module.name(...)` one of an imported module.
 
 ### 7.4 Axis aliases
 
-Axis aliases are pure parse-time sugar. They appear only in attribute values
-typed as `vector3d`:
+`x`, `+x`, `-x` and the same for y and z stand for a unit vector, as the
+whole value of a vector attribute or an `axis`. They are not accepted
+inside a `transform`.
 
-| Alias | Vector |
+### 7.5 A sign before braces
+
+`height="-{a}"` is the same as `height="{-a}"`.
+
+## 8. Lua
+
+### 8.1 The sandbox
+
+Scripts have `math`, `string`, `table`, the harmless base functions, and
+
+- `cadml.path(points)`: `{{x, y}, ...}` as closed path data;
+- `cadml.param(name)`: the value of a param of this file.
+
+There are no files, no clock and no loading of code. All scripts of one
+compile share one budget of instructions and memory (§16), and going over
+it is an error in every version. The same input gives the same output on
+every run (§10.7). The full list and the limits are in
+[Lua embedding](../lua-embedding.md).
+
+### 8.2 Names
+
+A script sees the file's param `max-thickness` as the variable
+`max_thickness`. Lua's own names are written in expressions as they are:
+`{airfoils.naca_4digit(chord, 12, 40)}`.
+
+The code outside functions runs once for the file, and once more for each
+set of values a def is used with, so a global that counts calls starts
+again there.
+
+### 8.3 Modules
+
+`import "x.lua" as m` runs the file in its own environment. When it
+returns a table, the functions in it are `m.name`; when it returns
+nothing, its global functions are. Returning anything else is an error.
+
+### 8.4 Inline scripts
+
+A function of a `<script>` is called by its bare name from expressions of
+the same file. It may call the modules the file imports, by alias.
+
+### 8.5 What scripts see of each other
+
+A module sees neither the inline scripts nor other modules, and cannot
+change what they see. In a file older than 0.4 a bare name that a script
+does not define is still looked up in the inline scripts and then in the
+modules, with a warning.
+
+## 9. Compilation
+
+The compiler turns a `.cadml` and all it imports into one `.fcadml`
+([compiler](../compiler.md) has the passes).
+
+### 9.1 What the compiler works out
+
+Imports, loops and patterns, mates (as transforms with literal numbers),
+and every expression that calls a script function (as its value).
+
+### 9.2 What stays as written
+
+Expressions without a script call. The engine works them out from the
+`<param>`s of the flat file, and needs no Lua.
+
+### 9.3 Values that change a count
+
+An instance may set a param that a loop, a pattern, a mate or a script
+call depends on. The compiler then makes a copy of the def for those
+values, which must be numbers it can work out. Instances with the same
+values share a copy.
+
+### 9.4 Changing compiled output
+
+Changing a `<param>` in a flat file changes the expressions that read it,
+not what the compiler worked out from it. Change the source, or give
+`--param`, and compile again.
+
+### 9.5 Every file is a namespace
+
+The names a file writes (params, defs, imports, script functions) mean
+what that file says they mean, and no other file can change them.
+
+- Files may use the same names without a clash.
+- An imported part is `<alias/>`, or `<alias.part/>` when its file
+  exports several. Defs of an imported file are private to it.
+- A file imported from several places is one set of definitions.
+- A value crosses into another file only on an instance:
+  `<bolt length="{length}"/>`. It is in the units of the imported file.
+- A part from a file with other `units` is scaled to the units of the
+  file that draws it.
+
+A breach is an error in a file that declares 0.4. In an older file it is
+a warning, and the name means what 0.3 took it to mean:
+
+| Written in an older file | What it gives |
 |---|---|
-| `+x` / `x` | `(1, 0, 0)` |
-| `-x` | `(-1, 0, 0)` |
-| `+y` / `y` | `(0, 1, 0)` |
-| `-y` | `(0, -1, 0)` |
-| `+z` / `z` | `(0, 0, 1)` |
-| `-z` | `(0, 0, -1)` |
+| Two imports with one alias | The later import |
+| An import and a `<def>` with one name | The import |
+| `<alias/>` for a file with several parts | Its last part |
+| A `<def>`, import or param that only the entry file has | The entry file's |
+| A script function of another file | That function |
+| `<alias.def/>`, a private def | That def |
+| A name defined nowhere, a script function that fails | Nothing is drawn for it |
 
-Resolution happens at parse time; the AST stores `Vec3` directly (or an
-expression node that resolves to a vector).
+In every version an imported file reads its own params, and a param
+worked out from another follows a value passed on the instance. Where
+that changes a size that 0.3 produced, the compiler says so and gives the
+value to pass to keep the old one.
 
-### 7.5 Negation outside braces
-
-Both forms are valid:
-```
-height="-{a}"      literal minus a single brace expression
-height="{-a}"      negation inside the expression
-```
-
-### 7.6 Whitespace inside braces
-
-Spaces inside `{...}` are insignificant: `{a*2}`, `{a * 2}`, `{ a * 2 }` all
-parse identically.
-
----
-
-## 8. Lua API
-
-### 8.1 Sandbox
-
-Lua runs in a strict sandbox. Available:
-
-- `math.*` — full standard math library
-- `cadml.path(points)` — `{{x,y}, ...}` → SVG path string `"M x,y L ... Z"`
-- `cadml.param(name)` — read a CADML param by name (string)
-
-Disallowed (not in environment):
-
-- `io`, `os`, `debug`, `package`, `require`, `dofile`, `loadfile`, `load`
-- File I/O, system calls, dynamic code loading
-
-### 8.2 Param access from Lua
-
-CADML kebab-case names are auto-translated to snake_case in Lua scope:
-
-```
-# CADML
-param max-thickness = 0.12
-```
-
-```lua
--- Lua sees:
-max_thickness   -- equals 0.12
-```
-
-Both `max_thickness` (direct) and `cadml.param("max-thickness")` (string
-lookup) work inside Lua; direct access is the preferred form.
-
-The translation is **one-directional**: CADML kebab-case → Lua snake_case.
-Lua-side identifiers (function names, exported table keys) keep their
-original spelling when referenced from CADML expressions:
-
-```lua
--- airfoils.lua
-function naca_4digit(c, t, n) ... end       -- snake_case in Lua
-```
-
-```
-import "ctl/aero/airfoils.lua" as airfoils
-
-# Reference from CADML expression — Lua snake_case kept as-is:
-<path d="{airfoils.naca_4digit(chord, 0.12, 40)}"/>
-```
-
-CADML expression scope therefore mixes kebab-case (CADML params) and
-snake_case (Lua module fields). The dot separator (`.`) makes the source
-of each identifier unambiguous.
-
-**Why the bridge is one-way.** Lua identifiers cannot contain `-` (a
-hyphen is the subtraction operator), so a CADML param like
-`max-thickness` is not a legal Lua name and *must* be rewritten to
-`max_thickness` to be reachable from a script — the kebab→snake
-translation is what makes CADML params visible in Lua at all. There is
-deliberately no reverse (snake→kebab) translation: a Lua-side name such
-as `naca_4digit` is already a valid token inside a CADML `{…}`
-expression (the expression grammar accepts `_` in identifiers), so it
-can be referenced verbatim. Auto-translating Lua names back to kebab
-would instead *break* those references and force authors to rename their
-Lua code. Keeping the bridge one-directional means each side is written
-in its own idiom and neither has to know the other's spelling rules.
-
-### 8.3 Lua module files
-
-A `.lua` file imported via `import "x.lua" as m` is wrapped in a per-import
-scope. Two patterns are supported, dispatched on whether the file ends with
-a `return` statement:
-
-**Free-form (no terminating `return`):**
-```lua
-function naca(c, t, n) ... end
-function clark_y(c, n) ... end
-```
-Top-level globals become `m.naca`, `m.clark_y`.
-
-**Module-pattern (terminating `return <table>`):**
-```lua
-local M = {}
-local function private_helper(x) ... end
-function M.naca(c, t, n) ... end
-return M
-```
-The returned table becomes `m`. Local functions remain private.
-
-A `return` of any non-table value is an error.
-
-### 8.4 Inline `<script>` blocks
-
-Inline `<script>` shares the same Lua state as imported modules. Top-level
-functions inside `<script>` are accessible directly by name (not namespaced):
-
-```xml
-<script lang="lua">
-  function helper(x) return x * 2 end
-</script>
-```
-
-```xml
-<extrude height="{helper(5)}">  <!-- works: helper visible in expression scope -->
-```
-
-Inline `<script>` code may also call into imported Lua modules. Imported
-module aliases live in the host file's expression scope (and therefore in
-the inline-Lua global scope):
-
-```
-import "ctl/aero/airfoils.lua" as airfoils
-
-<script lang="lua">
-  function tip_chord(root_chord, taper)
-    return airfoils.scale(naca_0012, root_chord * taper)
-  end
-</script>
-```
-
-The reverse — an imported `.lua` module reaching into the host file's
-inline `<script>` — does not work, because each imported `.lua` file is
-sealed in its own scope (Section 8.3).
-
-### 8.5 Cross-script scope
-
-Imported `.lua` files cannot access each other's exports in 0.3 (each is
-sealed in its own scope). Cross-module calls must go through the
-consuming `.cadml` file's expression scope. (Deferred to 0.3+.)
-
----
-
-## 9. Compilation Semantics
-
-The compiler (`cadml_compile`) lowers `.cadml` to `.fcadml`. The pipeline:
-
-```
-1. Parse entry file (frontmatter + body)
-2. Resolve imports (recursive)
-   - .cadml files: parse, register exports
-   - .lua files: load, evaluate to namespaced scope
-   - cycle detection
-3. Build per-file element vocabulary
-4. Validate name collisions
-5. Run <for> and <pattern> unrollers (per file, per body)
-6. Per-part: collect ports, evaluating port expressions against
-   compile-time param snapshot
-7. Per-assembly: walk nested instance tree, generate implicit <connect>s,
-   solve constraint graph, emit <part> with <group transform> siblings
-8. Hoist all <def>s (local + imported) into a single namespace
-9. Validate min/max constraints against use-site overrides
-10. Emit .fcadml (Section 10)
-
-Note: `<cut>` is **not** lowered here. The element is preserved and
-the evaluator handles it during mesh build — see §12.5.
-```
-
-### 9.1 What gets baked
-
-The compiler bakes (resolves to literal values):
-
-- **Assembly transforms.** Connect-solver math runs against a snapshot of
-  param values, producing literal `translate(...)` and `rotate(...)`
-  strings on `<group transform>` (the engine's transform-string
-  parser supports `translate`, `rotate`, `scale`, and `mirror`).
-- **`<for>` and `<pattern>` iterations.** Each iteration produces a
-  literal `<group transform="...">` sibling with loop variable
-  substituted in attribute expressions (for `<for>`) or transform
-  computed from index and pattern parameters (for `<pattern>`).
-- **`<cut>` wedges.** The cutting half-spaces (planar) are constructed
-  from compile-time-resolved angles and emitted as primitive geometry
-  inside `<difference>`.
-
-### 9.2 What stays symbolic
-
-The bundler distinguishes two classes of attribute expressions and
-treats them differently. The split keeps the evaluator free of any Lua
-runtime dependency without sacrificing parametric re-rendering.
-
-**Param-reference expressions** stay symbolic in the flat output. These
-are expressions that reference *only* frontmatter params, literals, and
-the 0.2 arithmetic operators (`+`, `-`, `*`, `/`, `%`, parens — see
-§7.2). The engine resolves them at evaluate time against the
-in-document `<param>` table:
-
-- `<extrude height="{plate-h}">` keeps `{plate-h}` symbolic.
-- `<extrude height="{plate-h + 2*overshoot}">` keeps the whole
-  expression symbolic.
-- `<rect x="{-plate-w/2}">` keeps it symbolic.
-- `<port position="0 0 {body-l}" ...>` keeps it symbolic.
-
-**Lua-call expressions** are evaluated **eagerly at bundle time**. These
-are expressions containing a function call: `{naca(c, t, n)}`,
-`{airfoils.naca(chord, thickness, 40)}`, `{math.max(plate-t, 6)}`. The
-result is substituted into the attribute as a literal string. The
-`<script>` block or imported `.lua` module that defined the function is
-still preserved in the flat output (for source-map provenance) but the
-result of the call is baked in.
-
-Rationale: param-ref expressions are cheap to evaluate (a hash lookup
-plus arithmetic) and useful symbolic for parametric re-rendering with
-overridden params at runtime. Lua-call expressions are expensive (full
-Lua runtime evaluation) and usually produce large generated strings
-(NACA airfoil path data, gear-tooth flank points) that would bloat the
-`.fcadml` if kept symbolic. Eager evaluation keeps the evaluator free
-of Lua and the flat document free of bulky path data.
-
-**Other items that survive symbolic:**
-
-- **`<param>` declarations.** Carried into the flat output as
-  `<param name="..." value="..."/>` body elements (one per param scope).
-  The `min`/`max` attributes are dropped after validation (already
-  checked at compile time).
-
-### 9.3 Param snapshot
-
-When the compiler needs a literal value (assembly solve, `<for>` bounds,
-`<cut>` angles), it uses a snapshot of current param values. The snapshot
-is the param's declared default, possibly overridden by the chain of
-`<X param-name="value"/>` instance overrides.
-
-This means: changing a param's value at runtime (via API) updates geometry
-expressions but **does not** update assembly transforms. Recompilation is
-required for runtime param changes that should affect mating geometry.
-
-### 9.4 Validation checks
-
-Failures at any of these checks produce a hard error with source location:
-
-- **Source loading**: parse errors, missing imports, import cycles,
-  unknown elements.
-- **Symbol resolution**: name collisions across `<def>`s, `<part>`s,
-  `<assembly>`s, and `<import>` aliases.
-- **`<for>` unrolling**: loop bounds not resolvable at compile time.
-- **`<cut>` lowering**: inconsistent parameters (e.g. depth larger than
-  the target bounding box, conflicting pivot specifications).
-- **`<port>` resolution**: port expressions referencing undefined
-  names.
-- **Assembly composition**: `<connect>` references to nonexistent
-  ports, over-constrained mates (multiple connects disagreeing within
-  tolerance), under-constrained mates that cannot be resolved.
-- **Param overrides**: instance-level `param-name=` values that fall
-  outside the param's declared `(min, max)` bounds.
-
----
-
-## 10. Flat Format (`.fcadml`)
+## 10. The flat format (`.fcadml`)
 
 ### 10.1 Structure
 
+`cadmlc examples/bolt-on-plate/bolt-on-plate.cadml`, shortened:
+
 ```
-[ Frontmatter — settings only ]
-version 0.3
-units mm
+# "..." stands for what is left out
+version 0.4.0
+compiled
 description "..."
 
-[ Body — XML ]
 <sources>
-  <source id="0" path="..." hash="..."/>
-  <source id="1" path="..." hash="..."/>
-  ...
+  <source id="0" path="bolt-on-plate.cadml" hash="e17f60c1..."/>
+  <source id="1" path="plate.cadml" hash="c32926e7..."/>
+  <source id="2" path="bolt.cadml" hash="8698be8a..."/>
 </sources>
-
-<def name="..."> ... </def>     <!-- one per imported part + private helpers -->
-<def name="..."> ... </def>
-
-<script lang="lua"> ... </script>    <!-- merged from all source files -->
-
-<part name="...">                    <!-- one or more exports (§2.2) -->
-  ...
-</part>
-```
-
-### 10.2 Frontmatter restrictions
-
-`.fcadml` frontmatter contains only settings (`version`, `units`,
-`description`). No imports, no params, no directives. All composition has
-been resolved.
-
-### 10.2.1 Where params land in `.fcadml`
-
-Frontmatter `param` declarations from authoring files become XML `<param>`
-elements in the flat output, placed according to which file they came from:
-
-- **Entry file's params**: emitted as direct children of the entry file's
-  exported `<part>` element, ahead of the geometry tree.
-- **Imported file's params**: emitted as direct children of the
-  corresponding `<def>` (the imported file's exported `<part>` is now a
-  `<def>` in the host's namespace).
-
-Each `<param>` element preserves the `name`, `value`, and any `min`/`max`
-constraints from the source declaration. The `min` and `max` attributes
-are **literal numbers only** in `.fcadml` (any expression in the source
-is resolved at compile time against the param snapshot). The `value`
-attribute may be a literal or an expression — expressions resolve at
-runtime against current param state.
-
-**Order is preserved from the source declaration**, both for entry-file
-hoists and for imported-file hoists. When a `value` expression references
-another param (a *derived param*, e.g. `param wh-z = {bk-bot-z + axle-inset}`),
-the engine binds params left-to-right so each `value` evaluates against
-the params declared before it. Forward references inside `value` are
-unsupported and yield a "could not evaluate" warning at compile time.
-
-Derived params behave identically whether the file is the compilation
-entry or is imported as a subfile. A subfile may freely declare derived
-params that reference its own earlier-declared params; the bundler
-preserves their order when hoisting them onto the imported `<def>`.
-Subfile derived params do **not** see the importing host's params — only
-the subfile's own declared params (with values supplied by instance
-overrides where the host passes them).
-
-```xml
-<def name="bolt">                          <!-- imported from bolt.cadml -->
-  <param name="length" value="30" min="5" max="200"/>
-  <param name="d" value="10" min="3" max="30"/>
-  <extrude height="{length}">
-    <circle r="{d/2}"/>
-  </extrude>
-  <port name="head" position="0 0 {length}" normal="-z" up="+x"/>
+<def name="plate" color="#506070" src="1:9:2">
+  <param name="thick" value="6" src="1:6:1"/>
+  <difference src="1:10:4"> ... </difference>
+  <port name="hole" position="0 0 {thick}" normal="0 0 1" up="1 0 0" src="1:27:4"/>
 </def>
-
-<part name="rig">                          <!-- entry file's part -->
-  <param name="bolt-spacing" value="50"/>
-  <bolt length="20"/>
-  <group transform="translate({bolt-spacing}, 0, 0)">
-    <bolt length="20"/>
-  </group>
+<def name="bolt" color="#383838" src="2:10:2"> ... </def>
+<part name="bolt-on-plate" src="0:8:2">
+  <group id="plate" src="0:19:4"><plate src="0:19:4"/></group>
+  <group id="bolt" transform="translate(0, 0, 6)" src="0:20:6"><bolt src="0:20:6"/></group>
 </part>
 ```
 
-### 10.3 Body element ordering in `.fcadml`
+| In the source | In the flat file |
+|---|---|
+| An imported part | A `<def>` with a unique name: `bolt`, `arm.bolt`; a private def is `bolt.head`; a name already taken gets `-2`, `-3`, … |
+| An imported `.lua` file | A `<script>`, `cadml.module("alias", [[ ... ]])` |
+| `param` lines | `<param>`s (§10.2.1) |
+| `<for>`, `<pattern>` | One `<group iteration="k">` per copy |
+| `<assembly>` | One `<part>` (§10.6) |
+| An expression that calls a script | Its value, with 17 significant digits, or its text |
+| `<stl src>`, `texture` | The file's bytes: `data`, `texture-data` |
+| Instances with values that change a count (§9.3) | One copy of the def per set of values: `gear`, `gear-2` |
+| A file with other `units` | A `<group transform="scale(...)">` around its instances |
 
-The body of a `.fcadml` file appears in this order:
+`<sources>` comes first. The other elements follow in no fixed order.
 
-1. `<sources>` element (always first; required if any `src` attributes are
-   present elsewhere).
-2. All `<def>` elements (including hoisted imports and local helpers).
-3. Optional merged `<script>` block (concatenated Lua from all source
-   files).
-4. One or more `<part>` elements (the file's deliverables — see §2.2).
-   Each `<part>` becomes a separately-named output mesh.
+### 10.2 The `compiled` line
 
-### 10.4 `<sources>` table
+The settings of §3.3 are the only frontmatter of a flat file; its
+`version` is that of the entry file, in three numbers. The line
+`compiled` after `version` marks it as output of the compiler. Only then
 
-A single `<sources>` element near the top of the body lists every source
-file consulted during compilation, indexed by ID:
+- `<sources>` and `src` are believed. In a hand-written file they are an
+  error, and ignored in an older one;
+- `<script>`s are kept as text and not run;
+- names may have the forms the compiler makes, `bolt.head` and `bolt#2`;
+- `import` and `param` lines are errors.
 
-```xml
-<sources>
-  <source id="0" path="shared/bolt.cadml" hash="abc123..."/>
-  <source id="1" path="plate.cadml"       hash="def456..."/>
-  <source id="2" path="rig.cadml"         hash="789012..."/>
-</sources>
-```
+Output of the 0.3 compiler has no such line: a file older than 0.4 counts
+as compiled when it has a `<sources>` table.
 
-Path resolution rules:
+### 10.2.1 Params
 
-- `path` attributes are stored **relative to the entry `.cadml` file's
-  directory**. This makes the `.fcadml` portable when the entire project
-  tree (entry + imports) is moved together.
-- Forward slashes (`/`) are used as path separators regardless of host
-  OS. Implementations normalise on emission.
-- The entry file is always `id="0"`. Subsequent IDs are assigned in
-  bundler discovery order (depth-first walk over imports). See
-  [`flat-ir.md`](flat-ir.md) §2 for the same rule stated more formally.
-- Hashes are SHA-256 of file content (UTF-8 bytes after BOM stripping
-  but before line-ending normalisation), encoded as lowercase hex.
+The entry file's params become children of each of its parts, an imported
+file's of each def made from it, in the order of the source. A default
+that calls a script is written as its value.
 
-Tools opening a `.fcadml` resolve `path` against the directory containing
-the `.fcadml` file (or against an explicit project root if the tool
-provides one). If the source file at the resolved location has a
-different hash, the source map is reported as stale.
+### 10.3 Elements that are gone
 
-### 10.5 `src` attributes
+`<assembly>`, `<connect>`, `<for>`, `<pattern>`, `at` and `port`.
+`<cut>`, `<port>` and `<param>` stay.
 
-Every meaningful node in the body carries a `src` attribute:
+### 10.4 `<sources>`
 
-```
-src="<file-id>:<line>:<col>"
-```
+`id` counts from 0, the entry file, in the order the compiler finds the
+files, depth first. `path` is relative to the entry file's folder, with
+forward slashes; a tool looks for it from the folder of the `.fcadml`.
+`hash` is the SHA-256 of the file, without a byte-order mark, in
+lower-case hex: a tool that finds another hash on disk knows the
+positions are out of date. `version` is written for a file that declares
+another version than the document; its elements are judged by it.
 
-Format: dotted-decimal where:
+Any file can say `compiled`, so paths, hashes and positions are claims of
+whoever wrote it.
 
-- `<file-id>` references the `<sources>` table.
-- `<line>` is 1-based line number in the source file.
-- `<col>` is 1-based column in the source file.
+### 10.5 `src`
 
-Generated nodes (synthesised by compiler passes such as `<for>`/`<pattern>`
-unrolling or assembly compilation) inherit `src` from the originating
-source element.
+`src="<source id>:<line>:<column>"`, line and column from 1, is where the
+element was written. An element the compiler made has the position of the
+one that caused it (§11). An id that is not in the table is an error.
 
-### 10.6 `<group id>` for assembler-visible structure
+### 10.6 Assemblies
 
-Groups generated by assembly compilation carry an `id` attribute:
-
-```xml
-<part name="rig">
-  <group id="plate-bottom">
-    <plate/>
-  </group>
-  <group id="bolt" transform="translate(0, 0, -14)">
-    <bolt length="20"/>
-  </group>
-</part>
-```
-
-Sub-assemblies preserve their internal hierarchy via nested groups:
-
-```xml
-<part name="bolt-stack">
-  <group id="bip">
-    <group id="plate-bottom"><plate/></group>
-    <group id="bolt"><bolt length="40"/></group>
-  </group>
-  <group id="plate-top" transform="translate(0, 0, 6)">
-    <plate/>
-  </group>
-</part>
-```
-
-ID rules:
-
-- **Compiler-synthesised groups** (those generated by the connect-solver
-  from `at`/`port` mates or from `<connect>`) always carry `id`. Default
-  ID is the source instance element name; user-supplied `id="..."` on the
-  instance element overrides.
-- **User-authored `<group>` elements** preserve their structure into
-  `.fcadml`. Their `transform` and `color` attributes carry through.
-  `<part>` and `<def>` additionally carry `texture-data` /
-  `texture-type` / `texture-scale` (§5.1) — always the embedded form;
-  a flat document never references an external image file.
-  They receive an `id` only if the user explicitly wrote one. Otherwise
-  they have no `id` and are not addressable by downstream tools as
-  scene-graph nodes (they're just transform wrappers).
-- IDs are unique within the immediate parent group. Collisions
-  auto-discriminate: `bolt`, `bolt#2`, `bolt#3` (deterministic per-file
-  ordering, stable across re-compiles).
-- Designer-internal groups (inside `<def>` bodies, no user-supplied `id`)
-  carry `transform` but no `id`.
+Each instance becomes `<group id transform>` around the instance, a
+sub-assembly a group of such groups. The id is the one written, else the
+element's name; where that is taken, also by an id written further down,
+`#2`, `#3`, … is added. Other groups have an `id`
+only where the author wrote one.
 
 ### 10.7 Idempotence
 
-`cadml_compile` is idempotent on flat input: running it on a `.fcadml`
-file produces the same `.fcadml` file (modulo source paths). This lets
-tools chain the compiler safely.
+Compiling a flat file again gives the same bytes, and so does compiling
+the same sources again with the same build. Builds for different platforms
+may differ in the last digits of what scripts compute (`math.sin`, `^`)
+and of numbers in a `transform`.
 
-### 10.8 Strip mode
+### 10.8 Without sources
 
-`cadml_compile --strip-sources` produces a `.fcadml` without the `<sources>`
-table and without `src` attributes — for production deploys where source
-mapping is not needed and minimum file size matters. Cuts ~20% of file
-size in typical cases.
+`cadmlc --strip-sources` leaves out `<sources>` and `src`. Diagnostics
+then give positions in the flat file. The versions of the files are left
+out too: the whole output is read by the entry file's version, so a
+warning of an older import can become an error. When files older than
+0.4 are mixed with files of 0.4, `cadmlc` warns; keep the sources then.
 
----
+### 10.9 What a flat file does not keep
 
-## 11. Source Mapping
+It builds the same solids. It does not hold loops, mates or imports to
+change, the names of mesh and image files, comments, warnings of the
+compile, or which parts were assemblies: `cadmlcheck` compares instances
+only in a `.cadml`. `--param` finds no param to set in it.
 
-### 11.1 Goals
+## 11. Positions of generated elements
 
-Every node in `.fcadml` traces to a line in an authoring `.cadml` or
-`.lua` file. Tools (viewers, error reporters, IDEs) use this for
-click-to-source navigation, error pointing, and debugging.
-
-### 11.2 What is tracked
-
-Per node:
-- File ID (index into `<sources>`)
-- Line number (1-based)
-- Column number (1-based)
-
-The triple is encoded as `src="<id>:<line>:<col>"`.
-
-### 11.3 Synthesised nodes
-
-Compiler-generated nodes (groups from connect-solving, unrolled `<for>`
-iterations) carry the source location of the *originating* element:
-
-| Generated node | Source location |
+| Made by | Has the position of |
 |---|---|
-| Assembly `<group>` from `at`/`port` mate | The instance element with `at`/`port` |
-| Assembly `<group>` from `<connect>` | The `<connect>` element |
-| Unrolled `<for>` iteration | The `<for>` element |
-| Unrolled `<pattern>` iteration | The `<pattern>` element |
+| A mate | The instance with `at` and `port`, or the `<connect>` |
+| A copy of a loop or pattern | The `<for>` or `<pattern>`; the elements in it keep their own |
 
-For unrolled iterations, the synthesised `<group>` may carry an
-`iteration="<index>"` attribute (optional, for tooling) so that
-click-to-source can highlight "iteration 2 of 4" in addition to pointing
-at the source line.
+## 12. Modifiers
 
-### 11.4 Hash-stamping
+`<fillet>`, `<chamfer>` and `<shell>` each take one child of a narrow
+class. Anything else is an error; in an older file a fillet or chamfer
+then does nothing and a shell gives nothing.
 
-`<source ... hash="..."/>` records SHA-256 of the source file at compile
-time. Tools comparing `.fcadml` against current source files detect
-staleness:
+### 12.1 What `<fillet>` and `<chamfer>` accept
 
-- If the current file's hash matches: source map is fresh.
-- If it differs: line numbers may be misaligned; tools warn.
+A solid that is
 
-Tools should refuse to navigate to a stale source line; instead, prompt
-the user to recompile.
+- **convex**: no inside corner anywhere, whether or not `select` chooses
+  it. An L-shaped profile, a block with a hole and a union of two blocks
+  all fail, and the message gives the corner's end points; and
+- **flat at the selected edges**: an edge of a curved face, such as the
+  rim of a cylinder or the corner of a `<rect rx>`, fails. A face counts
+  as curved where it bends by 30 degrees or less from one flat piece to
+  the next, so a prism of 12 or more sides can be rounded along its
+  length but not around its ends.
 
----
+A block is the typical input. A `<group transform>`, `<intersect>` or
+`<hull>` with such a result is accepted, and the faces at an edge may
+meet at any angle. Separate pieces are worked on one by one.
 
-## 12. Modifier Semantics
+### 12.2 `<fillet>`
 
-The exact-dimension guarantees in this section (`radius` matches in
-§12.2, `distance` matches in §12.3, uniform `thickness` in §12.4)
-describe the **reference engine** — the flat evaluator under
-`cadml::engine::evaluate_flat`, implemented in
-`src/engine/src/flat_geometry.cpp`. This is the engine the
-`cadmlstl`/`cadmlcheck`/`cadmlbuild` CLIs run, and the contract for
-`cadml::engine`.
+Each selected edge is replaced by part of a cylinder of `radius` that
+touches both faces, with the facets of the curve accuracy (§5.2). Where
+edges meet, the corner is where their rounds cross, not part of a sphere.
 
-### 12.1 Tier 1 predicate
+The round touches each face `radius / tan(a / 2)` from the edge, `a`
+being the angle between the faces; at a right angle that is `radius`. The
+strips so taken from a face may meet but not cross, and may not reach
+past it. On a block, a radius of half the shortest side is the largest.
 
-`<fillet>`, `<chamfer>`, and `<shell>` operate only on inputs satisfying
-the **Tier 1 predicate**:
+### 12.3 `<chamfer>`
 
-> *All convex edges of the input mesh selected by the modifier's `select`
-> attribute are straight line segments, AND all faces adjacent to those
-> selected edges are planar within float tolerance.*
+Each selected edge is replaced by a flat face that meets both faces
+`distance` from the edge. Where three such edges meet, the new faces meet
+in a point. The limit is that of a fillet's strips.
 
-Implementation:
+### 12.4 `<shell>`
 
-1. Compute logical faces by grouping coplanar adjacent triangles. Two
-   adjacent triangles are coplanar when their face normals agree within
-   the **planar-tolerance** (recommended: `1e-4` deviation in unit-normal
-   length, ≈ 0.006° angle; implementation may pick within `[1e-5, 1e-3]`).
-2. Logical edges are boundaries between distinct logical faces.
-3. For each selected logical edge: must consist of a single straight
-   segment (all sub-segments collinear within the same tolerance).
-4. For each face adjacent to a selected edge: must be a single logical
-   face (already true by step 1, but verified).
+The child is an `<extrude>`, written directly inside, of one convex
+outline: a circle, a rect with or without `rx`, a convex path. The
+outline is moved inwards by `thickness`, and walls and caps are that
+thick. A thickness that leaves no inside is an error: half the outline's
+width or more, or caps that together fill the height.
 
-The planar-tolerance is implementation-defined within the recommended
-range. Tighter tolerances reject more inputs (more conservative); looser
-tolerances accept inputs with subtle non-planarity (less conservative).
-The recommended `1e-4` is a balance suitable for typical mesh outputs of
-CADML primitives.
+`open` takes caps away. The shell stands where its `<extrude>` does: the
+start cap is at `z = 0` and the end cap at `z = height`, or at
+`-height/2` and `height/2` with `symmetric="true"`.
 
-Failure produces a hard error with diagnostic listing failing edges.
+| `open` | Takes away |
+|---|---|
+| absent | nothing: a closed hollow body |
+| `start`, `end` | that cap |
+| `start end` | both: a tube |
+| `face:position.z=0` | the cap at that height |
+| `face:normal=+z` | **both**: a normal matches either way round (§13.3) |
 
-### 12.2 `<fillet>` semantics
+A selector that matches neither cap is an error. A side wall cannot be
+opened.
 
-When the predicate is satisfied:
+### 12.5 `<cut>`
 
-- Each selected edge is replaced with a quarter-cylinder of the requested
-  radius.
-- At corners where two or more selected edges meet at 90°, a spherical
-  octant patch joins the cylinders.
-- Adjacent face triangles are trimmed back by the requested radius.
+Cuts one end of its first child with a tilted plane.
 
-Tier 1 only handles 90° corners. Other corner angles error.
+| Attribute | Meaning |
+|---|---|
+| `face` | `start` or `end`: the child's lowest or highest end along z |
+| `type` | `miter`: tilted along x by `angle`. `bevel`: along y by `angle`. `compound`: turned about y by `miter`, then about x by `bevel`. Absent: the other children are the cutter, and there must be one |
 
-The output mesh's actual fillet radius matches the requested `radius`
-attribute exactly (within float tolerance).
+The plane passes through the edge that stays, not through the middle of
+the end, so the stock keeps its full length there. A positive angle keeps
+the edge at the lowest x (for a bevel, y), a negative one the edge at the
+highest.
 
-### 12.3 `<chamfer>` semantics
+Angles lie between -90 and 90 degrees, both excluded. A cut that runs out
+of the far end of the stock is reported.
 
-When the predicate is satisfied:
+### 12.6 `<pattern>`
 
-- Each selected edge is replaced with a planar bevel face of width
-  `distance * sec(angle/2)`, where `angle` is the dihedral angle at the
-  edge.
-- At corners, planar miter patches join the bevels.
-- Adjacent face triangles are trimmed.
+| `type` | Copy `i`, from 0 to `count - 1` |
+|---|---|
+| `linear` | moved by `i × spacing` along `axis`; `spacing` is required, `angle` is not read |
+| `circular` | turned by `i × angle / count` about `axis` through the origin; `spacing` is not read |
 
-Tier 1 only handles 90° corners.
+`count` is a whole number from 1 to 10 000 and includes the copy that is
+not moved. `axis` is an alias or a vector, of which only the direction
+counts. In an older file a linear pattern also multiplies by its length,
+with a warning. An axis of length 0 is an error in every version.
 
-The bevel's measured width perpendicular to the original edge matches
-`distance` exactly.
+A pattern is unrolled by the compiler, like a loop.
 
-### 12.4 `<shell>` semantics
+## 13. Selectors
 
-`<shell>` operates only on:
-- `<extrude>` of a 2D primitive whose profile is convex.
-- `<revolve>` of a profile curve (any profile shape).
-
-Implementation: compute the 2D inset of the source profile by `thickness`
-using polygon-offset algorithms. Re-extrude (or re-revolve) the inset.
-Subtract inner from outer.
-
-Wall thickness is exact and uniform.
-
-For other inputs (`<sweep>`, `<loft>`, `<difference>` of primitives,
-non-convex profiles), `<shell>` errors.
-
-The `open` attribute removes cap faces from the resulting shell. For an
-`<extrude>`, the removable faces are the two caps: the **start** cap
-(outward normal `-z`, at `z = 0`) and the **end** cap (outward normal
-`+z`, at `z = height`). `open` accepts either form:
-
-- A **face selector** (Section 13) evaluated against the two cap faces.
-  `open="face:normal=+z"` opens the end cap; `open="face:position.z=0"`
-  opens the start cap. A selector matching neither cap is a warning
-  (the shell stays closed).
-- The convenience **keywords** `start`, `end`, or `start end` —
-  equivalent to `face:normal=-z`, `face:normal=+z`, and both,
-  respectively.
-
-`open="all"` is invalid (it would remove every face and leave an empty
-mesh) and is rejected at compile time. `open=""` (the default) yields a
-closed shell.
-
-### 12.5 `<cut>` semantics
-
-`<cut>` survives compilation (does not lower to `<difference>` at compile
-time). The engine resolves it at evaluation time when the target's
-bounding box is available.
-
-Rationale: the cutting wedge position depends on the target's actual
-extent (the *stays* edge per the angle-sign rule passes through the
-target's bbox edge). Without evaluating the target's geometry, the
-compiler cannot know the bbox, and a heuristic constant would produce
-incorrect cuts for most input sizes.
-
-Engine semantics (per the existing implementation):
-
-1. Evaluate the target's geometry; compute its bbox.
-2. Resolve `face`, `type`, `angle`/`miter`/`bevel` against current params.
-3. Compute the cutting half-space plane in the target's local frame:
-   - Position: at the target's `start` (z = bbox.min.z) or `end`
-     (z = bbox.max.z) face.
-   - Normal: derived from `type` and angle sign.
-   - Pivot: passes through the *stays* edge per the angle-sign rule
-     (positive miter angle → -X edge stays; negative → +X edge stays).
-4. Construct a slab sized from bbox extent (so the cutting volume fully
-   covers the side to remove).
-5. Bound the slab to one half of the stock so steep angles don't clip
-   the opposite face.
-6. For compound cuts: rotate around two axes (`miter` × `bevel`).
-7. For freeform cuts: use the user-provided child geometry as the cutter.
-8. Subtract: `target ∖ cutting_volume`.
-
-The wedge plane must pass through the stays-edge (not the centroid).
-This was a historical bug; the engine has a dedicated test suite for it.
-
-### 12.6 `<pattern>` lowering
-
-`<pattern>` is **unrolled at compile time**, consistent with `<for>`. The
-flat output never contains `<pattern>` elements.
-
-Each iteration becomes a literal `<group transform="...">` sibling
-containing a copy of the pattern's children:
-
-- `<pattern type="linear" count="N" axis="<axis>" spacing="S">` lowers to
-  N groups, each with `transform="translate(i*S * axis-vec)"` for
-  `i = 0 .. N-1`.
-- `<pattern type="circular" count="N" axis="<axis>" angle="A">` lowers to
-  N groups, each with `transform="rotate(i*A/N, axis-vec)"` for
-  `i = 0 .. N-1`.
-
-Each unrolled group's `src` attribute points at the originating
-`<pattern>` element (Section 11.3).
-
-Output size impact: the geometry inside each iteration is typically a
-bare instance reference (`<bolt/>`, `<plate/>`) of an imported part
-or local `<def>`, not inline geometry, so unrolling adds N
-lightweight group wrappers — negligible compared to the geometry size.
-
-This makes the engine's vocabulary smaller (one less iteration construct
-to handle) and gives downstream tools a uniform scene-graph view (each
-pattern instance is a regular group node).
-
----
-
-## 13. Selector Grammar
-
-The `select` attribute on `<fillet>`, `<chamfer>`, and `<shell open="...">`
-selects a set of edges or faces.
+`select` on `<fillet>` and `<chamfer>` chooses edges, `open` on `<shell>`
+faces.
 
 ### 13.1 Grammar
 
 ```
-selector       ::= "all" | scoped-predicate
-scoped-predicate ::= scope ":" predicate
-scope          ::= "edge" | "face"
-predicate      ::= field comparator value
-field          ::= identifier ("." identifier)*
-comparator     ::= "=" | ">" | "<" | ">=" | "<="
-value          ::= number | axis-alias | vector3d
+selector   ::= "all" | scope ":" field comparator value
+scope      ::= "edge" | "face"
+comparator ::= "=" | ">" | "<" | ">=" | "<="
+value      ::= number | axis alias | vector
 ```
 
-Whitespace inside the predicate is allowed but not required:
-`edge:dihedral>90` and `edge:dihedral > 90` are equivalent.
+Spaces around the comparator are allowed. A selector is one condition;
+there is no `and`, `or` or `not`. To treat groups of edges differently,
+split the shape. A `<chamfer>` may hold another `<chamfer>`; a
+`<fillet>` leaves curved faces, so nothing can follow it.
 
-### 13.2 Edge fields and operators
+### 13.2 Edges
 
-| Field | Type | Comparators | Example |
-|---|---|---|---|
-| `along` | axis-alias | `=` | `edge:along=+x` |
-| `dihedral` | number (deg) | `>`, `<`, `>=`, `<=`, `=` | `edge:dihedral>90` |
-| `position.x`, `position.y`, `position.z` | number | `=`, `>`, `<`, `>=`, `<=` | `edge:position.z=0` |
-| `length` | number | `>`, `<`, `>=`, `<=`, `=` | `edge:length>10` |
-
-Equality (`=`) tests on numeric fields use a scale-relative
-tolerance: `|a − b| < max(1e-9, 1e-6 · max(|a|, |b|))`. Authors
-selecting on values whose magnitudes vary by orders of magnitude
-within a single document don't need to worry about a single absolute
-tolerance falling out of step.
-
-`along` treats edges as **undirected** — a selector `along=+x`
-matches edges whose direction is parallel to either `+x` or `-x`.
-Authors who need signed orientation can use `dihedral` or
-`position.*` selectors instead. The matching angle tolerance is
-fixed at `1°` (`kSelectorAngleTolDeg`).
-
-### 13.3 Face fields and operators
-
-| Field | Type | Comparators | Example |
-|---|---|---|---|
-| `normal` | vector3d (or axis-alias) | `=` | `face:normal=+z` |
-| `position.x`, `position.y`, `position.z` | number | `=`, `>`, `<`, `>=`, `<=` | `face:position.z=10` |
-| `area` | number | `>`, `<`, `>=`, `<=`, `=` | `face:area>100` |
-
-`face:normal=` matches when the angle between the face's outward
-normal and the given vector is below the `1°` angle tolerance.
-Faces are treated as **undirected**, matching the `edge:along=`
-convention — `face:normal=+z` matches both `+z`-facing and
-`-z`-facing faces. Use `position.*` for signed selection when
-needed.
-
-### 13.4 Combinators
-
-Selectors are single predicates in 0.3 — there are no logical
-combinators (`and`, `or`, `not`). Complex selection is achieved
-through geometric decomposition (Section 12 — composition over
-generality).
-
-### 13.5 Selector errors
-
-- **Malformed syntax** — an unknown scope or field, an illegal
-  comparator for the field (`along`/`normal` accept only `=`), or a
-  value that doesn't parse for the field's type — is a **compile-time
-  error** reported by the bundler with the modifier's source location.
-- **Wrong scope for the modifier** is also a compile-time error:
-  `<fillet>`/`<chamfer>` `select` expect an edge selector (`edge:…`) or
-  `all`; `<shell>` `open` expects a face selector (`face:…`) or the
-  `start`/`end` keywords.
-- A well-formed selector that **matches no edges/faces** produces a
-  **warning**, not an error — the modifier leaves the mesh unchanged.
-  (It does *not* silently fall back to "match everything".)
-- A selector that matches edges failing the Tier 1 predicate
-  (Section 12.1) produces an error.
-
----
-
-## 14. Errors and Diagnostics
-
-### 14.1 Error categories
-
-Bundler categories (`CompileError::Category`):
-
-| Category | When |
+| Field | Example |
 |---|---|
-| `Parse` | Malformed XML or frontmatter |
-| `Schema` | Valid syntax, but invalid attributes / structure |
-| `Vocabulary` | Unknown element name, or local name collides with a reserved built-in |
-| `Import` | Cannot resolve an import, import cycle, oversized source, or extension-dispatch failure |
-| `Validation` | Param `min`/`max` violation, instance override out of range |
-| `Composition` | `<connect>` references a nonexistent port, over- or under-constrained mate, `<for>` / `<pattern>` lowering failure, `<cut>` parameter inconsistency |
-| `Lua` | Sandbox violation, runtime Lua error, missing global, type mismatch in a Lua call |
-| `Internal` | Bundler-bug indicator — file a report if you see one |
+| `along`, only with `=` | `edge:along=z` |
+| `position.x`, `.y`, `.z`, of the edge's midpoint | `edge:position.z=20` |
+| `length` | `edge:length>10` |
+| `dihedral`, the angle inside the solid, in degrees: 90 on a block | `edge:dihedral>100` |
 
-Engine warnings / errors are emitted as `FlatEvalError` with a plain
-text `message` and a `SourceRange`. The most common payloads:
+`along` matches either direction, within 1 degree. Numbers are equal
+when they differ by less than a millionth of the larger one, or by less
+than 1e-9.
 
-| Payload prefix | Meaning |
+### 13.3 Faces
+
+| Field | Example |
 |---|---|
-| `division by zero in expression` / `modulo by zero in expression` | Promoted to an error in the result (hard) |
-| `could not evaluate <attr> expression` | Surfaced as a warning; geometry continues with a 0 fallback |
-| CSG / modifier failures | Surface as warnings; the affected mesh is empty |
+| `normal`, only with `=` | `face:normal=+z` |
+| `position.x`, `.y`, `.z`, of the middle of its corners | `face:position.z=10` |
+| `area` | `face:area>100` |
 
-### 14.2 Diagnostic format
+`normal` matches either direction, within 1 degree: `+z` is top and
+bottom. Use `position` to tell them apart.
 
-Every error includes:
-- Category
-- Source file + line + column (where known)
-- Brief explanatory message
-- Suggestion when one applies
+### 13.4 Errors
 
-Example:
-```
-error[vocabulary]: bolt-stack.cadml:8 — unknown element <bolts>
-  did you mean <bolt>?
-  in scope: bolt, plate. built-ins: extrude, circle, rect, sketch,
-                                    group, part, def, ...
-```
+A selector that cannot be read, or an edge selector where a face is
+needed, is an error in every version. One that matches nothing, or an
+edge the modifier cannot work on (§12.1), is an error; it never falls
+back to all.
 
-### 14.3 Warnings
+## 14. Diagnostics
 
-| Source | Reason |
+### 14.1 Categories
+
+| Category | About |
 |---|---|
-| `cadml_check` interference | Two parts overlap above tolerance |
-| `cadml_check` under-constrained | Instance has free DOF |
-| Selector matches no edges/faces | The selector is dead code |
-| Stale source map (in tools) | `.fcadml` references a `.cadml` whose hash has changed |
-| Unrecognized frontmatter setting | Forward-compatible reading; ignore |
+| `parse` | XML or frontmatter that cannot be read |
+| `schema` | Attributes, elements in the wrong place, expressions that cannot be read |
+| `vocabulary` | Names of elements, defs and params |
+| `import` | Files |
+| `validation` | `min`, `max` and values passed to params |
+| `composition` | Mates, loops and patterns |
+| `lua` | Scripts |
+| `internal` | A mistake in the compiler; please report it |
+| `engine` | Geometry that cannot be built as written |
+| `solid`, `interference`, `gap` | `cadmlcheck` on the finished parts |
 
-Warnings do not block compilation or rendering by default. CLI tools may
-escalate warnings to errors with `--strict`.
+### 14.2 Errors and warnings
 
----
+**Geometry that cannot be built as written is an error**, and the tools
+write nothing for a document with an error.
 
-## 15. Versioning
+A few findings are warnings in every version, because the solid is the
+one described and probably not the one meant:
 
-### 15.1 Spec versions
+- a profile drawn clockwise, which is turned round;
+- a setting below an import or a param;
+- an `<stl>` mesh that is not closed or holds a triangle twice;
+- instances that no mate joins (§6.5);
+- a part in several loose pieces, or with a sheet of no thickness in it
+  (`cadmlcheck`);
+- a `texture-scale` that is not positive.
 
-CADML evolves incrementally. Each spec version (this document is `0.3`) is
-identified by the string in `version` declarations.
+### 14.3 Format
 
-- **Patch (e.g., `0.1.1`)**: bug fixes only. No new elements, no schema
-  changes. All `0.1.0` files parse identically under `0.1.1`.
-- **Minor (e.g., `0.2`)**: additive — new elements, new attributes, new
-  modifiers, new selectors. Existing files continue parsing under their
-  declared version.
-- **Major (e.g., `1.0`)**: breaking changes. Old files require migration.
+The tools print one diagnostic per line on stderr:
 
-### 15.2 Version pinning
+```
+plate.cadml:12:6: error[engine]: extrude: `height="0"` must be a number greater than 0
+```
 
-The `version` declaration in each file determines which built-in element
-set is reserved (Section 4.3). A file declaring `version 0.1` is validated
-against 0.1's reserved set; future spec versions cannot break it by
-adding new built-ins to that file's namespace.
+The path is the file the mistake is in, which may be an imported one. A
+diagnostic about the document as a whole has no position. After 200
+diagnostics only their number is given.
 
-The compiler must support reading and validating files for any spec
-version it claims to implement. A `version` newer than the compiler
-recognizes is an error.
+Exit codes: 0 nothing wrong, 1 the design has errors, 2 the tool was used
+wrongly.
 
-### 15.3 Compatibility table
+## 15. Versions
 
-A compiler implementing spec 0.3 accepts files that declare `version
-0.1`, `version 0.2` or `version 0.3` (including patch forms such as
-`0.1.0` or `0.3.0`); each file is validated against the reserved set
-and attribute vocabulary of the version *it* declares (§15.2). Any other
-literal version string (`0.4`, `1.0`, anything else) is rejected with an
-unrecognized-spec-version error.
+### 15.1 Numbers
 
-| Spec | Added |
+`major.minor`; a third number is accepted and ignored. A minor version
+adds elements, attributes and checks, and older files keep compiling. A
+major one may break them.
+
+### 15.2 Each file by its own version
+
+A file is read by the rules of the version it declares: its reserved
+names, its attributes, and whether a finding is an error or a warning. An
+older file imported into a 0.4 document keeps its warnings.
+
+A document may import files of its own version or older, not newer. A def
+whose name the entry file's version reserves (`stl` in a `version 0.1`
+file) cannot be imported; rename it.
+
+### 15.3 History
+
+| Version | Adds |
 |---|---|
-| 0.1 | Initial language: 30 built-in element names |
-| 0.2 | `<stl>` mesh import (31 names) |
-| 0.3 | `texture` / `texture-data` / `texture-type` / `texture-scale` attributes on `<part>` and `<def>`; no new element names |
+| 0.1 | The language |
+| 0.2 | `<stl>` |
+| 0.3 | `texture` and its companions on `<part>` and `<def>` |
+| 0.4 | No element and no attribute. Strict checks, every file a namespace (§9.5), one curve accuracy in millimetres (§5.2), STL in millimetres, scaling between units |
 
-A document may import files declaring
-an equal-or-older spec version, never a newer one — the compiled flat
-document carries the entry file's version, so newer-spec vocabulary
-cannot be smuggled beneath an older declaration. The compiler does not
-heuristically "degrade" newer files to older semantics.
+Any other version is an error.
 
----
+### 15.4 The version rule
 
-## Appendix A — Pipeline summary
+**What 0.4 reports as an error is a warning, with the same text, in a
+file that declares an older version**, and the file builds what it built
+before. Three kinds of thing do not follow the declared version.
 
-```
-.cadml files                                     [authoring source]
-    ├── frontmatter (settings + imports + params)
-    └── body (XML: <def>s, <script>s, <part> or <assembly>)
-        │
-        ▼
-    cadml_compile                                [bundler]
-        ├── parse all imports recursively
-        ├── build per-file vocabulary
-        ├── unroll <for> and <pattern>
-        ├── port collection per <part>
-        ├── assembly compile (connect-solving)
-        ├── hoist <def>s into flat namespace
-        └── emit .fcadml
-        │
-        ▼
-.fcadml file                                     [flat compiled]
-    ├── settings frontmatter
-    ├── <sources> table
-    ├── <def>s (geometry definitions)
-    ├── <script> (merged Lua)
-    └── one or more <part>s (each a deliverable mesh, scene-graph hierarchy via <group id>)
-        │
-        ▼
-    flat engine                                  [evaluator]
-        ├── parse .fcadml
-        ├── reject authoring constructs (defense in depth)
-        ├── evaluate primitives, booleans, modifiers
-        ├── apply transforms, resolve <param> expressions
-        └── emit mesh / glTF / STL / 3MF
-```
+**Errors in every version**: XML or frontmatter that cannot be read; a
+missing, cyclic or outside file; an image or mesh that is not one; a
+file with nothing to build; a reserved name; two defs or two exports of
+one name; a value passed to a param that does not exist or does not
+allow it; a loop or pattern without a count that can be worked out; a
+pattern about an axis of length 0; a mate that names nothing; a script
+that cannot be read; a selector that cannot be read; division by zero;
+the limits of §16.
 
----
+**Corrected geometry**: mates turn the child, sub-paths make holes, an
+imported file reads its own params, a param worked out from another
+follows it. [Upgrading](../upgrading-to-0.4.md) lists all of them.
 
-## Appendix B — Element reference summary
+**Changed defaults**, which go by the version of the entry file:
 
-**Authoring-only (compiled away):**
-`<assembly>`, `<connect>`, `<for>`, `<pattern>`, mating instance
-elements (named imports with `at`/`port`).
+| | Before 0.4 | From 0.4 |
+|---|---|---|
+| Curve accuracy (§5.2) | Document units or fixed steps | 0.005 mm |
+| STL export | In document units | In millimetres |
+| A part from a file with other `units` | Not scaled, with a warning | Scaled |
 
-**Survive into `.fcadml`:**
-`<part>`, `<def>`, `<group>`, `<svg>`, `<port>`, `<param>`,
-`<script>`, `<sources>`, `<source>`, all primitives (`<circle>`,
-`<rect>`, `<path>`, `<sketch>`), all 2D-to-3D operations
-(`<extrude>`, `<revolve>`, `<sweep>`, `<loft>`, `<helix>`), all
-booleans (`<union>`, `<difference>`, `<intersect>`, `<hull>`),
-`<fillet>`, `<chamfer>`, `<shell>`, `<cut>` (engine resolves with
-bbox), plus bare named-element instantiation (`<bolt/>`,
-`<plate/>`, resolved to their `<def>` lookup).
+## 16. Limits
 
-**Total reserved built-in names (0.1):** 30 (including the
-flat-output trio `param`, `sources`, `source` that the compiler
-emits but the user never authors directly).
+Going over any of these is an error in every version.
 
----
+| What | Limit |
+|---|---|
+| One source file | 64 MiB |
+| Files imported by one document | 1 000, and 256 MiB together |
+| One texture image | 16 MiB |
+| Elements inside each other, as written and as built through defs | 256 |
+| Brackets, calls and signs inside each other in an expression | 256 |
+| Instances inside instances | 64 |
+| Values of one `<for>`, counted or listed | 100 000 |
+| `count` of one `<pattern>` | 10 000 |
+| Attribute text in all copies made by loops and patterns | 64 MiB |
+| Copies of defs for passed values (§9.3) | 4096 |
+| `segments` | 4096 |
+| `turns` of a `<helix>` | 10 000 |
+| Points of one `<path>`, curves cut into pieces | 30 000 |
+| Triangles of one `<stl>` | 1 000 000 |
+| Triangles of all solids built | 2 000 000 |
+| Solids joined where they overlap, or given to other booleans and hulls, in all | 10 000 |
+| Size of a coordinate | 1e12 |
+| Lua, all scripts of one compile | 100 000 000 instructions, 64 MiB held at once, 1 GiB in total |
 
-*End of CADML 0.3 specification.*
+A solid counts once, when it is made, for each copy that is built. The
+result of a boolean, a hull, or of joining children that overlap is a
+new solid. Groups, instances and parts around a solid add nothing.
+
+A program that embeds the engine may set the limits on triangles, solids,
+path points and depth itself, and may stop an evaluation between two
+elements. One boolean of very many facets is not cut short, so files from
+strangers belong in a process that can be stopped from outside.

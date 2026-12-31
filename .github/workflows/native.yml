@@ -5,11 +5,12 @@
 
 name: native
 
-# Run on every push and pull request (no path filters — a green build
+# Run on every pull request and every push to main (no path filters — a green build
 # is a repo-wide invariant, and path-filtered runs silently skipped
 # changes that did affect the build) plus on every published release.
 on:
   push:
+    branches: [main]
   pull_request:
   release:
     types: [published]

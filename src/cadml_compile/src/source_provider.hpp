@@ -28,6 +28,9 @@ namespace cadml::compile {
 struct ReadResult {
     std::optional<std::string> contents;
     bool                        too_large = false;
+    // Where the file really is, relative to the root, when the provider
+    // follows links: two keys with one `real` name are one file.
+    std::string                 real;
 };
 
 // Normalize a relative path into a canonical lookup key: lexically
@@ -48,10 +51,13 @@ inline std::string normalize_key(std::string_view p) {
 // The provider contract. A type models SourceProvider if it offers
 //   ReadResult read(std::string_view) const
 // returning the file's bytes (or a too_large=true marker / blank
-// result if the key isn't available).
+// result if the key isn't available), and
+//   bool outside(std::string_view) const
+// for a key that is not in the entry file's folder, the project's root.
 template <class P>
 concept SourceProvider = requires(const P& p, std::string_view key) {
     { p.read(key) } -> std::same_as<ReadResult>;
+    { p.outside(key) } -> std::same_as<bool>;
 };
 
 // Whether two paths end in the same file extension, ignoring ASCII case.
@@ -131,8 +137,13 @@ public:
         if (f.gcount() != static_cast<std::streamsize>(sz)) return {};
         ReadResult r;
         r.contents = std::move(out);
+        r.real = candidate.lexically_relative(root_).generic_string();
         return r;
     }
+
+    // Keys start at the entry's folder, so one that leaves it starts with
+    // `../`, which the resolver has refused.
+    bool outside(std::string_view) const { return false; }
 
 private:
     std::filesystem::path root_;
@@ -181,7 +192,14 @@ public:
         return r;
     }
 
+    // The folder of the entry file. Not set, every file is inside.
+    void set_root(std::string folder) { root_ = std::move(folder); }
+    bool outside(std::string_view key) const {
+        return !root_.empty() && !normalize_key(key).starts_with(root_ + "/");
+    }
+
 private:
+    std::string root_;
     std::unordered_map<std::string, std::string> files_;
 };
 static_assert(SourceProvider<InMemoryProvider>);

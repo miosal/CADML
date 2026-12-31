@@ -2,6 +2,7 @@
 // Copyright 2026 miosal@cadml.org
 
 #include <cadml/compile/bundler.hpp>
+#include <cadml/engine/flat_analysis.hpp>
 #include <cadml/engine/flat_evaluator.hpp>
 #include <cadml/types.hpp>
 
@@ -77,6 +78,21 @@ TEST_P(ExampleMetricsTest, MatchesInvariants) {
     check("bbox dy", got.dy, want.dy);
     check("bbox dz", got.dz, want.dz);
 #endif
+}
+
+TEST(ExampleHoles, AreAsManyAsTheDescriptionSays) {
+    const std::pair<const char*, std::size_t> examples[] = {
+        { "angle-bracket", 6 },     // three in each leg
+        { "flange", 5 },            // four bolts and the bore
+    };
+    for (const auto& [name, count] : examples) {
+        const auto cr = cadml::compile::compile_file(
+            fs::path{ CADML_EXAMPLES_DIR } / name / (std::string(name) + ".cadml"));
+        ASSERT_TRUE(cr.ok()) << name;
+        const auto er = cadml::engine::evaluate_flat(cr.document);
+        EXPECT_EQ(cadml::engine::flat_holes(cr.document, er).entries.size(), count)
+            << name;
+    }
 }
 
 struct Namer {

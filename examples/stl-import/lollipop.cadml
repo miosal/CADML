@@ -1,11 +1,11 @@
-version 0.3
+version 0.4
 units mm
-description "Lollipop demonstrating <stl> mesh import: the candy head is an imported STL sphere (sphere.stl, welded into a manifold solid on import) and the stick is a native CADML cylinder. The two are combined with a boolean <union> — the imported mesh composes with CSG primitives like any other 3D leaf."
+description "Lollipop demonstrating <stl> mesh import: the candy head is an imported STL sphere (sphere.stl, welded into a manifold solid on import) and the stick is a native CADML cylinder. The two are combined with a boolean <union> — the imported mesh composes with the other shapes like any solid."
 
 param stick-r   = 3.5
 param stick-len = 65
 
-<part name="lollipop" color="crimson">
+<part name="lollipop" color="#DC143C">
   <union>
     <!-- Candy head: an STL sphere imported from disk. STL is unitless
          and carries no placement, so the mesh arrives centred at the

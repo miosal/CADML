@@ -117,6 +117,8 @@ struct SourceFile {
     SourceFileId id = NO_FILE;
     std::string path;            // relative to entry directory (forward slashes)
     std::string hash;            // SHA-256 of UTF-8 bytes, lowercase hex
+    // The spec version this file declares. Empty means the document's.
+    std::string version;
 };
 
 // Location of a node in a source file. file may be NO_FILE for
@@ -193,11 +195,12 @@ std::string to_string(SpecVersion v);
 inline constexpr SpecVersion kSpecV01{0, 1};
 inline constexpr SpecVersion kSpecV02{0, 2};
 inline constexpr SpecVersion kSpecV03{0, 3};
+inline constexpr SpecVersion kSpecV04{0, 4};
 
 // The newest spec version this implementation knows. Every version-gated
 // surface (reserved-name sets, the compiler's version acceptance check)
 // derives from the `since` column of the built-in table and this value.
-inline constexpr SpecVersion kSpecLatest = kSpecV03;
+inline constexpr SpecVersion kSpecLatest = kSpecV04;
 
 // Parse the leading "major.minor" of a `version` declaration (accepts
 // the normalised "0.2.0" form DocumentMeta stores as well as a bare
@@ -234,6 +237,9 @@ std::optional<SpecVersion> builtin_since(std::string_view name);
 // Inverse: returns the canonical built-in name, or empty for Instance/
 // Unknown.
 std::string_view builtin_name_from_node_type(NodeType type);
+
+// The names of the built-in elements a file of version `spec` can use.
+std::vector<std::string_view> builtin_names(SpecVersion spec);
 
 // Whether this type is one of the reserved built-in element names.
 bool is_builtin(NodeType type);
@@ -331,6 +337,10 @@ struct GroupAttrs {
 struct ScriptAttrs {
     std::string lang = "lua";    // "lua" only in 0.1
     std::string source;          // raw script body (no CDATA needed)
+    // Set by the compiler on the text of an imported .lua file: the name
+    // the file's exports are bound to. Compiled text shows such a script
+    // as a call of `cadml.module`, which nothing runs.
+    std::string module;
 };
 
 struct ForAttrs {
@@ -495,16 +505,21 @@ struct ParamAttrs {
     std::string value_expr;      // expression as written
     std::optional<double> min;   // literal in flat output
     std::optional<double> max;   // literal in flat output
+    // Set while compiling on a copy of a param of the file's frontmatter,
+    // to tell it from a <param> the body declares itself.
+    bool from_file = false;
+    bool from_script = false;    // as in ParamDecl
 };
 
 // <sources> wrapper element in .fcadml body.
 struct SourcesAttrs {};
 
-// <source id="..." path="..." hash="..."/> child of <sources>.
+// <source id="..." path="..." hash="..." [version="..."]/> child of <sources>.
 struct SourceAttrs {
     std::uint32_t id = 0;
     std::string path;
     std::string hash;
+    std::string version;         // written when it is not the document's
 };
 
 // Instance: any element whose tag name isn't one of the 28 built-ins.
@@ -515,7 +530,10 @@ struct SourceAttrs {
 // fields. Any other attribute is treated as a param override and
 // stored in `param_overrides`.
 struct InstanceAttrs {
-    std::string ref_name;        // the element tag name
+    std::string ref_name;        // the element tag name; after bundling, the
+                                 // def's document-wide name
+    std::string authored_name;   // the tag as written, when bundling changed
+                                 // ref_name; not serialized
     std::string id;              // optional, for <connect> targeting
     std::string at;              // parent port (mating); empty = bare instance
     std::string port;            // own port (mating)
@@ -523,6 +541,10 @@ struct InstanceAttrs {
     // Param overrides keyed by param name. Values are raw expression
     // strings; min/max validation happens at compile time.
     std::unordered_map<std::string, std::string> param_overrides;
+
+    const std::string& tag() const {
+        return authored_name.empty() ? ref_name : authored_name;
+    }
 };
 
 // Fallback for elements the parser couldn't classify. The body parser
@@ -594,18 +616,18 @@ struct DocumentMeta {
     std::string catalogue_version;
     std::string interference_tolerance; // raw text, e.g. "0.01mm³"; empty = 0
 
-    // Pairs of part names whose mutual interference `cadml_check`
-    // should suppress. Populated by the assembly compiler from
-    // `<connect ... allow-interference="true"/>` elements (def-name
-    // of inst_a, def-name of inst_b). Symmetric in semantics but
-    // stored as written for diagnostic clarity.
-    //
-    // Not (yet) round-tripped via .fcadml frontmatter — consumers
-    // that re-parse the flat text lose this list. Tools driving the
-    // engine via the in-memory `Document` (cadml_check, the future
-    // viewer) read it directly from this field. Adding a frontmatter
-    // directive (`interference-allow "<a>" "<b>"`) is straightforward
-    // when a tool needs the round-trip.
+    // True for compiler output (the `compiled` frontmatter line). Only
+    // there are `src` attributes and the <sources> table believed, and its
+    // scripts are not run: every call was worked out when it was compiled.
+    bool compiled = false;
+
+    // Names of the parts that were compiled from an `<assembly>`. Their
+    // `<group id>` children are the instances `cadmlcheck` compares.
+    std::vector<std::string> assembly_parts;
+
+    // Pairs of instance ids joined by `<connect allow-interference="true">`,
+    // which `cadmlcheck` does not report. Neither list is written to
+    // .fcadml, so a flat file is checked as plain parts.
     std::vector<std::pair<std::string, std::string>> allow_interference_pairs;
 };
 
@@ -631,6 +653,9 @@ struct ParamDecl {
     std::optional<double> min;
     std::optional<double> max;
     SourceRange source;
+    // Set while compiling: `value_expr` called a script and is now the
+    // number it gave.
+    bool from_script = false;
 };
 
 // ────────────────────────────────────────────────────────────────────────

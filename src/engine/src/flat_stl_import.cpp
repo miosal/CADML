@@ -3,6 +3,7 @@
 
 #include "flat_stl_import.hpp"
 
+#include <cadml/constants.hpp>
 #include <cadml/types.hpp>   // parse_double_strict
 
 #include <bit>
@@ -134,14 +135,27 @@ StlParse parse_stl(std::string_view bytes) {
     // count, so a length-exact match is the robust discriminator (some
     // binary files start with the ASCII keyword "solid"). 64-bit math
     // avoids overflow on a hostile count field.
+    StlParse r;
     if (bytes.size() >= 84) {
         const auto* u = reinterpret_cast<const unsigned char*>(bytes.data());
         const std::uint32_t ntri = read_u32(u + 80);
         if (84ull + static_cast<std::uint64_t>(ntri) * 50ull == bytes.size()) {
-            return parse_binary(bytes, ntri);
+            if (ntri <= kMaxStlTriangles) return parse_binary(bytes, ntri);
+            r.too_large = true;
         }
     }
-    return parse_ascii(bytes);
+    if (!r.too_large) {
+        r = parse_ascii(bytes);
+        r.too_large = r.mesh.triangle_count() > kMaxStlTriangles;
+    }
+    if (r.too_large) {
+        r = {};
+        r.too_large = true;
+        r.error = "the file has more than " +
+                  std::to_string(kMaxStlTriangles) +
+                  " triangles; simplify the mesh before importing it";
+    }
+    return r;
 }
 
 }  // namespace cadml::engine::detail

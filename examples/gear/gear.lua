@@ -58,8 +58,7 @@ function involute_gear(mod, z, pa_deg, pts_per_flank)
         -- has to start there (matching the previous segment's last
         -- point) and end at the symmetric position on the left
         -- flank's first point. Using atan(t_max) instead made the
-        -- arc start ~30 deg off and produced a self-intersecting
-        -- polygon that Manifold then rejected as non-manifold.
+        -- arc start ~30 deg off, so that the outline crossed itself.
         local theta_outer = t_max - math.atan(t_max)
         local tip_start = base_angle + offset + theta_outer
         local tip_end   = base_angle + angular_pitch - offset - theta_outer

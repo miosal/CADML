@@ -115,7 +115,7 @@ SelectorParseResult parse_selector(std::string_view spec) {
     const auto colon = s.find(':');
     if (colon == std::string_view::npos) {
         return fail("selector `" + std::string(s) +
-                    "` must be `all` or `<edge|face>:<field><cmp><value>`");
+                    "` must be `all` or a condition such as `edge:along=z`");
     }
     const auto scope_str = trim(s.substr(0, colon));
     const auto pred       = trim(s.substr(colon + 1));

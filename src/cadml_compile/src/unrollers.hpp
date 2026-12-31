@@ -3,6 +3,10 @@
 
 #pragma once
 
+#include "namespaces.hpp"
+#include "param_scopes.hpp"
+
+#include <cadml/constants.hpp>
 #include <cadml/types.hpp>
 
 #include <cstdint>
@@ -33,6 +37,9 @@ struct UnrollBudget {
 
     std::uint64_t limit = kDefaultLimit;
     std::uint64_t used  = 0;
+    // Bytes of attribute text in the copies: a loop over a long path makes
+    // few nodes and much text.
+    std::uint64_t text_used = 0;
     bool          tripped = false;   // set true on the first overflow
 
     // Try to charge `n` nodes against the budget. Returns true if the
@@ -42,6 +49,12 @@ struct UnrollBudget {
         if (tripped) return false;
         if (n > limit - used) { tripped = true; return false; }
         used += n;
+        return true;
+    }
+    bool charge_text(std::uint64_t bytes) {
+        if (tripped) return false;
+        if (bytes > kMaxUnrolledText - text_used) { tripped = true; return false; }
+        text_used += bytes;
         return true;
     }
 };
@@ -56,15 +69,21 @@ struct UnrollBudget {
 // the same `UnrollBudget` so nested for-inside-pattern (and vice
 // versa) charges accumulate.
 void unroll_for_elements(Document& doc,
-                          const std::vector<ParamDecl>& params,
+                          const ParamsByFile& scopes,
+                          const Modules& modules,
                           UnrollBudget& budget,
-                          std::vector<CompileError>& errors_out);
+                          Diagnostics out);
 
-// Run the <pattern> unroller across all <pattern> elements in `doc`.
 void unroll_pattern_elements(Document& doc,
-                              const std::vector<ParamDecl>& params,
+                              const ParamsByFile& scopes,
+                              const Modules& modules,
                               UnrollBudget& budget,
-                              std::vector<CompileError>& errors_out);
+                              Diagnostics out);
+
+// Put the number each `{...}` gives in the place of the block, in the
+// names of instances, groups and ports: `b{3 - 1}.end` is `b2.end`.
+void work_out_names(Document& doc, BodyScopes& bodies, const Modules& modules,
+                    Diagnostics out);
 
 }  // namespace detail
 }  // namespace cadml::compile

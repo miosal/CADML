@@ -104,6 +104,52 @@ TEST(InMemory, ParentRelativeImportResolvesToRoot) {
     EXPECT_NE(r.flat_text.find("path=\"shared/box.cadml\""), std::string::npos);
 }
 
+TEST(InMemory, TheEntrysFolderIsTheRoot) {
+    const std::string solid = "<extrude height=\"1\"><circle r=\"1\"/></extrude>";
+    const auto with = [&](const std::string& version, const std::string& import) {
+        return compile_in_memory(files({
+            { "b.cadml", "version 0.3\n<part>" + solid + "</part>" },
+            { "a/lib/b.cadml", "version 0.3\n<part>" + solid + "</part>" },
+            { "a/main.cadml", "version " + version + "\nimport \"" + import +
+                              "\" as b\n<part><b/></part>" } }), "a/main.cadml");
+    };
+    EXPECT_TRUE(with("0.4", "lib/b.cadml").ok());
+    EXPECT_TRUE(with("0.4", "../a/lib/b.cadml").ok());
+    const auto now = with("0.4", "../b.cadml");
+    ASSERT_FALSE(now.ok());
+    EXPECT_NE(now.errors[0].message.find("resolves outside the project root"),
+              std::string::npos);
+    const auto older = with("0.3", "../b.cadml");
+    EXPECT_TRUE(older.ok());
+    ASSERT_EQ(older.warnings.size(), 1u);
+    EXPECT_NE(older.warnings[0].message.find("error from version 0.4"),
+              std::string::npos);
+
+    const auto mesh = compile_in_memory(files({ { "m.stl", "solid x" },
+        { "a/main.cadml", "version 0.4\n<part><stl src=\"../m.stl\"/></part>" } }),
+        "a/main.cadml");
+    ASSERT_FALSE(mesh.ok());
+    EXPECT_NE(mesh.errors[0].message.find("outside the project"), std::string::npos);
+}
+
+TEST(InMemory, StrippingTheSourcesOfMixedVersionsIsToldAbout) {
+    const std::string solid = "<extrude height=\"1\"><circle r=\"1\"/></extrude>";
+    const auto with = [&](const std::string& other, bool sources) {
+        CompileOptions options;
+        options.include_source_map = sources;
+        return compile_in_memory(files({
+            { "b.cadml", "version " + other + "\n<part>" + solid + "</part>" },
+            { "main.cadml", "version 0.4\nimport \"b.cadml\" as b\n<part><b/></part>" } }),
+            "main.cadml", options);
+    };
+    const auto r = with("0.3", false);
+    EXPECT_TRUE(r.ok());
+    ASSERT_EQ(r.warnings.size(), 1u);
+    EXPECT_NE(r.warnings[0].message.find("`b.cadml` is version 0.3"), std::string::npos);
+    EXPECT_TRUE(with("0.3", true).warnings.empty());
+    EXPECT_TRUE(with("0.4", false).warnings.empty());
+}
+
 TEST(InMemory, LuaModuleImport) {
     auto r = compile_in_memory(
         files({
@@ -407,7 +453,7 @@ TEST(InMemory, TexturePathInlinedAsDataAndType) {
 TEST(InMemory, TextureJpegExtensionMapsToJpegMime) {
     auto r = compile_in_memory(
         files({
-            { "oak.jpeg", "jpeg bytes" },
+            { "oak.jpeg", "\xff\xd8\xff" "jpeg bytes" },
             { "main.cadml",
               "version 0.3\n<part texture=\"oak.jpeg\"/>" },
         }),
@@ -415,6 +461,25 @@ TEST(InMemory, TextureJpegExtensionMapsToJpegMime) {
     ASSERT_TRUE(r.ok()) << (r.errors.empty() ? "" : r.errors[0].message);
     const auto& pa = std::get<cadml::PartAttrs>(r.document.nodes[0].attrs);
     EXPECT_EQ(pa.texture.type, "image/jpeg");
+}
+
+TEST(InMemory, TextureMustBeTheImageItsNameSays) {
+    auto compile = [](const char* name, const std::string& bytes) {
+        return compile_in_memory(
+            files({
+                { name, bytes },
+                { "main.cadml", std::string("version 0.3\n<part texture=\"") +
+                                    name + "\"/>" },
+            }),
+            "main.cadml");
+    };
+    for (const auto& r : { compile("notes.png", "version 0.4\nsecret"),
+                           compile("oak.jpg", kPngBytes),
+                           compile("empty.png", "") }) {
+        ASSERT_EQ(r.errors.size(), 1u);
+        EXPECT_NE(r.errors[0].message.find("is not a "), std::string::npos);
+        EXPECT_TRUE(r.flat_text.empty());
+    }
 }
 
 TEST(InMemory, TextureResolvesRelativeToAuthoringFile) {
@@ -499,6 +564,31 @@ TEST(InMemory, TextureOversizeRejected) {
         << "oversize image must be refused, not embedded";
 }
 
+TEST(InMemory, ATextureFileMustBeTheImageItsNameSays) {
+    const auto with = [](const std::string& name, const std::string& bytes) {
+        return compile_in_memory(
+            files({
+                { name, bytes },
+                { "main.cadml",
+                  "version 0.3\n<part name=\"p\" texture=\"" + name + "\">"
+                  "<extrude height=\"1\"><circle r=\"1\"/></extrude></part>" },
+            }),
+            "main.cadml");
+    };
+    for (const auto& [name, bytes] :
+         std::vector<std::pair<std::string, std::string>>{
+             { "notes.png", "secret text" },
+             { "photo.jpg", kPngBytes },
+             { "empty.png", "" } }) {
+        const auto r = with(name, bytes);
+        ASSERT_EQ(r.errors.size(), 1u) << name;
+        EXPECT_NE(r.errors[0].message.find("is not a "), std::string::npos);
+        EXPECT_EQ(r.flat_text.find("texture-data"), std::string::npos);
+    }
+    EXPECT_TRUE(with("photo.jpeg",
+                     std::string("\xff\xd8\xff\xe0", 4) + "fake").ok());
+}
+
 TEST(InMemory, TextureInSpec02ImportIsVocabularyError) {
     // A 0.2 library carrying `texture` is a stale declaration in the
     // library, reported as such rather than resolved.
@@ -564,4 +654,32 @@ TEST(InMemory, ImportOfOtherFilesDoesNotQuoteThem) {
         EXPECT_NE(r.errors[0].message.find("is not a .cadml or .lua file"),
                   std::string::npos);
     }
+}
+
+TEST(InMemory, WindowsLineEndsCompileToTheSameText) {
+    const std::string lua  = "-- a\nfunction w()\n  return 2\nend\n";
+    const std::string main = "version 0.4\ndescription \"d\"\nimport \"m.lua\" as m\n\n"
+                             "<script lang=\"lua\"><![CDATA[\nfunction h()\n"
+                             "  return 3\nend\n]]></script>\n"
+                             "<part name=\"p\">\n  <extrude height=\"{h()}\">\n"
+                             "    <circle r=\"{m.w()}\"/>\n  </extrude>\n</part>\n";
+    const auto windows = [](const std::string& text) {
+        std::string out;
+        for (const char c : text) {
+            if (c == '\n') out += '\r';
+            out += c;
+        }
+        return out;
+    };
+    CompileOptions opts;
+    opts.include_source_map = false;   // it holds a hash of each file
+    const auto unix_text = compile_in_memory(
+        files({ { "m.lua", lua }, { "main.cadml", main } }), "main.cadml", opts);
+    const auto windows_text = compile_in_memory(
+        files({ { "m.lua", windows(lua) }, { "main.cadml", windows(main) } }),
+        "main.cadml", opts);
+    ASSERT_TRUE(unix_text.ok()) << unix_text.errors[0].message;
+    ASSERT_TRUE(windows_text.ok()) << windows_text.errors[0].message;
+    EXPECT_EQ(windows_text.flat_text, unix_text.flat_text);
+    EXPECT_EQ(windows_text.flat_text.find('\r'), std::string::npos);
 }

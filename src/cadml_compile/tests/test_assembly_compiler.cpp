@@ -2,6 +2,7 @@
 // Copyright 2026 miosal@cadml.org
 
 #include <cadml/compile/bundler.hpp>
+#include <cadml/serializer.hpp>
 
 #include <gtest/gtest.h>
 
@@ -408,6 +409,71 @@ TEST(AssemblyCompiler, InconsistentCycleEmitsOverConstraintWarning) {
         << "redundant inconsistent connect should warn about over-constraint";
 }
 
+namespace {
+
+// Two blocks mated face to face, and once more by ports that disagree
+// or, with `foot`, agree.
+CompileResult two_mates(const std::string& version, const std::string& second,
+                        const std::string& up = "+x") {
+    return cs("version " + version + "\nunits mm\n"
+        "<def name=\"block\"><extrude height=\"3\"><rect width=\"10\" height=\"10\"/>"
+        "</extrude>"
+        "<port name=\"top\" position=\"0 0 3\" normal=\"+z\" up=\"" + up + "\"/>"
+        "<port name=\"foot\" position=\"0 0 0\" normal=\"-z\" up=\"+x\"/>"
+        "<port name=\"side\" position=\"5 0 1\" normal=\"+x\" up=\"+z\"/></def>"
+        "<assembly name=\"a\"><block id=\"b1\"/>"
+        "<block id=\"b2\" at=\"b1.top\" port=\"foot\"/>" + second +
+        "</assembly>");
+}
+
+bool names(const std::vector<CompileError>& list, std::string_view text) {
+    for (const auto& e : list) {
+        if (e.message.find(text) != std::string::npos) return true;
+    }
+    return false;
+}
+
+}  // namespace
+
+TEST(AssemblyCompiler, MatesThatDisagreeAreAnErrorFrom04) {
+    const std::string text = "remove one of the mates, or correct the ports";
+    const std::string bad = "<connect a=\"b1.side\" b=\"b2.foot\"/>";
+    const auto now = two_mates("0.4", bad);
+    EXPECT_FALSE(now.ok());
+    EXPECT_TRUE(names(now.errors, text));
+    const auto old = two_mates("0.3", bad);
+    EXPECT_TRUE(old.ok());
+    EXPECT_TRUE(names(old.warnings, text));
+    EXPECT_TRUE(two_mates("0.4", "<connect a=\"b1.top\" b=\"b2.foot\"/>").ok());
+}
+
+TEST(AssemblyCompiler, AnUpThatSaysNoTurnIsReportedAndReplaced) {
+    const std::string text = "port `top`: `up` is 0 0 0 or runs along `normal`";
+    const auto placed = [](const CompileResult& r) {
+        std::vector<std::string> out;
+        const std::string text = serialize(r.document);
+        const std::string mark = "transform=\"";
+        for (auto at = text.find(mark); at != std::string::npos;
+             at = text.find(mark, at + 1)) {
+            const auto from = at + mark.size();
+            out.push_back(text.substr(from, text.find('"', from) - from));
+        }
+        return out;
+    };
+    const auto derived = two_mates("0.3", "", "0 1 0");
+    ASSERT_TRUE(derived.ok());
+    for (const char* up : { "+z", "-z", "0 0 0", "0 0 {1 + 1}" }) {
+        EXPECT_TRUE(names(two_mates("0.4", "", up).errors, text)) << up;
+        const auto old = two_mates("0.3", "", up);
+        EXPECT_TRUE(old.ok()) << up;
+        EXPECT_TRUE(names(old.warnings, text)) << up;
+        EXPECT_FALSE(placed(old).empty());
+        EXPECT_EQ(placed(old), placed(derived)) << up;
+    }
+    // A slanted one is laid into the face.
+    EXPECT_TRUE(two_mates("0.4", "", "1 0 1").ok());
+}
+
 TEST(AssemblyCompiler, ConsistentCycleHasNoOverConstraintWarning) {
     // Two redundant connects whose ports describe the SAME placement —
     // the cycle closes consistently and D3 must NOT warn.
@@ -501,10 +567,11 @@ TEST(AssemblyCompiler, AllowInterferenceOnConnectAggregatedToMeta) {
     EXPECT_TRUE(r.ok()) << (r.errors.empty() ? "" : r.errors[0].message);
     ASSERT_EQ(r.document.meta.allow_interference_pairs.size(), 1u);
     const auto& [a, b] = r.document.meta.allow_interference_pairs[0];
-    // Pair recorded as (def-name of inst_a, def-name of inst_b);
-    // explicit <connect> stores a as written, so order is bolt, plate.
-    EXPECT_TRUE((a == "bolt" && b == "plate") ||
-                  (a == "plate" && b == "bolt"));
+    // Recorded by instance id, as written on the <connect>.
+    EXPECT_EQ(a, "bo");
+    EXPECT_EQ(b, "pl");
+    ASSERT_EQ(r.document.meta.assembly_parts.size(), 1u);
+    EXPECT_EQ(r.document.meta.assembly_parts[0], "rig");
 }
 
 TEST(AssemblyCompiler, NoAllowInterferenceLeavesMetaEmpty) {
@@ -529,7 +596,7 @@ TEST(AssemblyCompiler, NoAllowInterferenceLeavesMetaEmpty) {
 }
 
 TEST(AssemblyCompiler, AllowInterferencePairsDedup) {
-    // Two connects between the same def pair, both allow-interference —
+    // Two connects between the same instances, both allow-interference —
     // should land as a single entry in meta (de-duplicated).
     TempProject p;
     p.write("plate.cadml",
@@ -633,4 +700,113 @@ TEST(AssemblyCompiler, BoltOnPlateWithPlateOnTable) {
     EXPECT_EQ(count_substr(r.flat_text, "<group id=\"bolt\""),  1u);
     // Plate stacks on table top (z=50).
     EXPECT_NE(r.flat_text.find("translate(0, 0, 50"), std::string::npos);
+}
+
+// ─── Instances inside <for>, <pattern> and <group> ──────────────────
+
+namespace {
+
+const char* const kBlock =
+    "<def name=\"blk\"><param name=\"len\" value=\"20\"/>"
+    "<extrude height=\"2\"><rect width=\"{len}\" height=\"4\"/></extrude>"
+    "<port name=\"end\" position=\"{len} 2 1\" normal=\"1 0 0\" up=\"0 0 1\"/>"
+    "<port name=\"start\" position=\"0 2 1\" normal=\"-1 0 0\" up=\"0 0 1\"/>"
+    "</def>";
+
+CompileResult assembly(const std::string& version, const std::string& body) {
+    return cs("version " + version + "\n" + kBlock +
+              "<assembly name=\"t\">" + body + "</assembly>");
+}
+
+}  // namespace
+
+TEST(AssemblyCompiler, InstancesInALoopAreMated) {
+    const auto r = assembly("0.4",
+        "<blk id=\"b0\"/>"
+        "<for var=\"i\" values=\"1 2\">"
+        "<blk id=\"b{i}\" at=\"b0.end\" port=\"start\" len=\"{i * 10}\"/></for>");
+    ASSERT_TRUE(r.ok()) << r.errors[0].message;
+    EXPECT_TRUE(r.warnings.empty());
+    for (const char* id : { "b1", "b2" }) {
+        EXPECT_NE(r.flat_text.find("<group id=\"" + std::string(id) +
+                                   "\" transform=\"translate(20, 0, 0)\""),
+                  std::string::npos) << r.flat_text;
+    }
+}
+
+TEST(AssemblyCompiler, InstancesInAGroupOrPatternKeepItsTransform) {
+    const auto r = assembly("0.4",
+        "<blk/>"
+        "<group transform=\"translate(0, 0, 5)\"><blk/></group>"
+        "<pattern type=\"linear\" count=\"2\" axis=\"+z\" spacing=\"10\">"
+        "<blk/></pattern>");
+    ASSERT_TRUE(r.ok()) << r.errors[0].message;
+    // Placed by a transform, so not loose ends.
+    EXPECT_TRUE(r.warnings.empty());
+    EXPECT_EQ(count_substr(r.flat_text, "<blk "), 4u);
+    for (const char* t : { "translate(0, 0, 5)", "translate(0, 0, 0)",
+                           "translate(0, 0, 10)" }) {
+        EXPECT_NE(r.flat_text.find("<group transform=\"" + std::string(t) + "\""),
+                  std::string::npos) << t;
+    }
+}
+
+TEST(AssemblyCompiler, InstanceInATransformCannotMate) {
+    for (const char* body : {
+            "<blk id=\"a\"/><group transform=\"translate(0, 0, 5)\">"
+            "<blk id=\"b\" at=\"a.end\" port=\"start\"/></group>",
+            "<group transform=\"translate(0, 0, 5)\"><blk id=\"a\"/></group>"
+            "<blk id=\"b\" at=\"a.end\" port=\"start\"/>",
+            "<group transform=\"translate(0, 0, 5)\"><blk id=\"a\"/></group>"
+            "<blk id=\"b\"/><connect a=\"a.end\" b=\"b.start\"/>" }) {
+        const auto r = assembly("0.4", body);
+        ASSERT_EQ(r.errors.size(), 1u) << body;
+        EXPECT_NE(r.errors[0].message.find("cannot take part in a mate"),
+                  std::string::npos);
+    }
+}
+
+TEST(AssemblyCompiler, SolidInAnAssemblyIsReported) {
+    const std::string body =
+        "<blk/><extrude height=\"5\"><rect width=\"3\" height=\"3\"/></extrude>";
+    const auto now = assembly("0.4", body);
+    ASSERT_EQ(now.errors.size(), 1u);
+    EXPECT_NE(now.errors[0].message.find("<extrude> in assembly `t` is not"
+                                         " drawn"), std::string::npos);
+
+    const auto before = assembly("0.3", body);
+    ASSERT_TRUE(before.ok());
+    ASSERT_EQ(before.warnings.size(), 1u);
+    EXPECT_NE(before.warnings[0].message.find("error from version 0.4"),
+              std::string::npos);
+    EXPECT_EQ(before.flat_text.find("<extrude height=\"5\""), std::string::npos);
+}
+
+TEST(AssemblyCompiler, ANormalThatComesToZeroIsReportedOnce) {
+    const auto with = [](const std::string& version, const std::string& vectors) {
+        const std::string solid = "<extrude height=\"1\"><circle r=\"1\"/></extrude>";
+        return compile_string("version " + version + "\nparam n = 0\n"
+            "<def name=\"key\"><port name=\"foot\" " + vectors + "/>" + solid +
+            "</def>\n<def name=\"base\"><port name=\"top\" position=\"0 0 1\""
+            " normal=\"+z\"/>" + solid + "</def>\n<assembly name=\"t\">"
+            "<base id=\"b\"/><key id=\"k\" at=\"b.top\" port=\"foot\"/></assembly>");
+    };
+    const std::string flat = "position=\"0 0 0\" normal=\"0 0 {n}\"";
+    const auto now = with("0.4", flat);
+    ASSERT_EQ(now.errors.size(), 1u);
+    EXPECT_NE(now.errors[0].message.find("`normal` comes to 0 0 0"), std::string::npos);
+    EXPECT_EQ(now.errors[0].source.line, 3u);
+    EXPECT_TRUE(with("0.3", flat).ok());
+    // Not called missing on top of what is wrong with it.
+    const auto odd = with("0.3", "position=\"0 0\" normal=\"+z\"");
+    ASSERT_EQ(odd.errors.size(), 1u);
+    EXPECT_NE(odd.errors[0].message.find("invalid `position`"), std::string::npos);
+}
+
+TEST(AssemblyCompiler, DisconnectedWarningIsOneLine) {
+    const auto r = assembly("0.4", "<blk id=\"a\"/><blk id=\"b\"/>");
+    ASSERT_EQ(r.warnings.size(), 1u);
+    EXPECT_EQ(r.warnings[0].message.find('\n'), std::string::npos);
+    EXPECT_NE(r.warnings[0].message.find("component 0: `a`; component 1: `b`"),
+              std::string::npos);
 }

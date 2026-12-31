@@ -30,8 +30,14 @@ target_link_libraries(cadml_engine
 if (CADML_BUILD_TESTS)
     add_executable(cadml_engine_tests
         tests/test_flat_analysis.cpp
+        tests/test_flat_check.cpp
         tests/test_flat_color.cpp
         tests/test_flat_evaluator.cpp
+        tests/test_import_scope.cpp
+        tests/test_file_namespaces.cpp
+        tests/test_solids.cpp
+        tests/test_profiles.cpp
+        tests/test_limits.cpp
     )
     target_link_libraries(cadml_engine_tests
         PRIVATE

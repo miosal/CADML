@@ -13,6 +13,7 @@ add_library(cadml_types STATIC
     src/selector.cpp
     src/serializer.cpp
     src/sha256.cpp
+    src/text.cpp
 )
 
 target_include_directories(cadml_types PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -23,7 +24,7 @@ add_library(cadml::types ALIAS cadml_types)
 target_link_libraries(cadml_types
     PRIVATE
         pugixml::pugixml
-        sol2::sol2
+        Lua::Lua
         picosha2
 )
 
@@ -40,6 +41,7 @@ if (CADML_BUILD_TESTS)
         tests/test_selector.cpp
         tests/test_serializer.cpp
         tests/test_sha256.cpp
+        tests/test_text.cpp
     )
     target_link_libraries(cadml_types_tests
         PRIVATE

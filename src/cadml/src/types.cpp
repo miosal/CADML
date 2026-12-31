@@ -141,6 +141,14 @@ std::optional<SpecVersion> builtin_since(std::string_view name) {
     return std::nullopt;
 }
 
+std::vector<std::string_view> builtin_names(SpecVersion spec) {
+    std::vector<std::string_view> out;
+    for (const auto& entry : kBuiltins) {
+        if (entry.since <= spec) out.push_back(entry.name);
+    }
+    return out;
+}
+
 std::string_view builtin_name_from_node_type(NodeType type) {
     for (const auto& entry : kBuiltins) {
         if (entry.type == type) return entry.name;

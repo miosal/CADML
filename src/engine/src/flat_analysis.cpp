@@ -3,10 +3,7 @@
 
 #include <cadml/engine/flat_analysis.hpp>
 
-#include <cadml/engine/flat_color.hpp>
-#include <cadml/expression.hpp>
-
-#include <manifold/manifold.h>
+#include "flat_manifold.hpp"
 
 #include <algorithm>
 #include <array>
@@ -16,9 +13,9 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <optional>
 #include <map>
 #include <set>
-#include <sstream>
 #include <tuple>
 #include <string>
 #include <unordered_map>
@@ -31,59 +28,6 @@ namespace cadml::engine {
 namespace {
 
 constexpr double kInf = std::numeric_limits<double>::infinity();
-
-// ── Local FlatMesh → manifold::MeshGL64 (mirrors flat_geometry.cpp) ──
-manifold::MeshGL64 to_meshgl(const FlatMesh& mesh) {
-    manifold::MeshGL64 gl;
-    gl.numProp = 3;
-    gl.vertProperties.reserve(mesh.vertices.size() * 3);
-    for (const auto& v : mesh.vertices) {
-        gl.vertProperties.push_back(v.x);
-        gl.vertProperties.push_back(v.y);
-        gl.vertProperties.push_back(v.z);
-    }
-    gl.triVerts.reserve(mesh.indices.size());
-    for (const auto idx : mesh.indices) {
-        gl.triVerts.push_back(static_cast<std::uint64_t>(idx));
-    }
-    gl.Merge();
-    return gl;
-}
-
-// Build a 3x4 transform that maps world → local frame where the slicing
-// plane is at z=0 with `plane_up` becoming +Y.
-manifold::mat3x4 plane_to_xy(const std::array<double, 3>& point,
-                             const std::array<double, 3>& normal,
-                             const std::array<double, 3>& up) {
-    auto norm3 = [](double x, double y, double z) {
-        const double L = std::sqrt(x * x + y * y + z * z);
-        return manifold::vec3(x / L, y / L, z / L);
-    };
-    manifold::vec3 Z = norm3(normal[0], normal[1], normal[2]);
-    manifold::vec3 raw_up(up[0], up[1], up[2]);
-    manifold::vec3 Y = raw_up - Z * linalg::dot(raw_up, Z);
-    double ylen = linalg::length(Y);
-    if (ylen < 1e-9) {
-        manifold::vec3 fallback = (std::fabs(Z.x) < 0.9)
-            ? manifold::vec3(1, 0, 0) : manifold::vec3(0, 1, 0);
-        Y = fallback - Z * linalg::dot(fallback, Z);
-        ylen = linalg::length(Y);
-    }
-    Y = Y / ylen;
-    manifold::vec3 X = linalg::cross(Y, Z);
-
-    manifold::vec3 P(point[0], point[1], point[2]);
-    manifold::vec3 t(-linalg::dot(X, P),
-                     -linalg::dot(Y, P),
-                     -linalg::dot(Z, P));
-
-    manifold::mat3x4 M;
-    M[0] = { X.x, Y.x, Z.x };
-    M[1] = { X.y, Y.y, Z.y };
-    M[2] = { X.z, Y.z, Z.z };
-    M[3] = t;
-    return M;
-}
 
 // Tag string for a node. Built-ins go through libcadml's canonical
 // helper; for `Instance` the actual element name lives in the node's
@@ -100,7 +44,6 @@ std::string node_tag(NodeType t) {
 // surface it; everything else returns empty.
 std::string node_name(const Node& n) {
     return std::visit([](auto&& a) -> std::string {
-        using T = std::decay_t<decltype(a)>;
         if constexpr (requires { a.name; })          return a.name;
         else if constexpr (requires { a.ref_name; }) return a.ref_name;
         else if constexpr (requires { a.id; }) {
@@ -112,6 +55,207 @@ std::string node_name(const Node& n) {
 }
 
 }  // namespace
+
+// ─── Topology adjacency ──────────────────────────────────────────────
+namespace {
+
+// For each vertex, a number shared by every vertex at the same position.
+std::vector<std::uint32_t> weld(const FlatMesh& mesh) {
+    struct Hash {
+        std::size_t operator()(const std::array<double, 3>& p) const {
+            std::size_t h = 0;
+            for (double c : p) {
+                h = h * 1000003u ^ std::hash<double>{}(c);
+            }
+            return h;
+        }
+    };
+    std::unordered_map<std::array<double, 3>, std::uint32_t, Hash> seen;
+    std::vector<std::uint32_t> id(mesh.vertices.size());
+    for (std::size_t i = 0; i < mesh.vertices.size(); ++i) {
+        const auto& v = mesh.vertices[i];
+        // Adding zero makes -0.0 and 0.0 the same key.
+        const std::array<double, 3> key{ v.x + 0.0, v.y + 0.0, v.z + 0.0 };
+        id[i] = seen.emplace(key, static_cast<std::uint32_t>(seen.size()))
+                    .first->second;
+    }
+    return id;
+}
+
+std::uint64_t edge_key(std::uint32_t a, std::uint32_t b) {
+    return (a < b) ? (std::uint64_t(a) << 32 | b)
+                   : (std::uint64_t(b) << 32 | a);
+}
+
+struct Shells {
+    std::vector<std::uint32_t> parent;
+    std::uint32_t find(std::uint32_t x) {
+        while (parent[x] != x) { parent[x] = parent[parent[x]]; x = parent[x]; }
+        return x;
+    }
+    // Smaller root wins, so the result does not depend on visiting order.
+    void unite(std::uint32_t a, std::uint32_t b) {
+        const auto ra = find(a), rb = find(b);
+        if (ra != rb) parent[std::max(ra, rb)] = std::min(ra, rb);
+    }
+};
+
+}  // namespace
+
+TopologyAdjacency flat_topology_adjacency(const FlatMesh& mesh) {
+    TopologyAdjacency out;
+    if (mesh.indices.empty()) return out;
+
+    const auto id = weld(mesh);
+    const auto tris = static_cast<std::uint32_t>(mesh.triangle_count());
+    auto corner = [&](std::uint32_t t, int k) {
+        return id[mesh.indices[3 * t + k]];
+    };
+    auto degenerate = [&](std::uint32_t t) {
+        return corner(t, 0) == corner(t, 1) || corner(t, 1) == corner(t, 2) ||
+               corner(t, 2) == corner(t, 0);
+    };
+
+    // ── Edge classification ────────────────────────────────────────
+    // `net` counts the triangles running along the edge one way minus
+    // those running the other way: zero for a consistently wound pair.
+    struct Edge { std::uint32_t count = 0; int net = 0; std::uint32_t tri = 0; };
+    std::unordered_map<std::uint64_t, Edge> edges;
+    edges.reserve(mesh.indices.size());
+    Shells shells;
+    shells.parent.resize(tris);
+    for (std::uint32_t t = 0; t < tris; ++t) shells.parent[t] = t;
+    double min_len = kInf;
+    double max_len = 0;
+    for (std::uint32_t t = 0; t < tris; ++t) {
+        if (degenerate(t)) continue;
+        for (int k = 0; k < 3; ++k) {
+            const auto a = corner(t, k), b = corner(t, (k + 1) % 3);
+            auto& e = edges[edge_key(a, b)];
+            if (e.count++ == 0) e.tri = t;
+            e.net += (a < b) ? 1 : -1;
+            const double L = (mesh.vertices[mesh.indices[3 * t + k]] -
+                              mesh.vertices[mesh.indices[3 * t + (k + 1) % 3]])
+                                 .length();
+            min_len = std::min(min_len, L);
+            max_len = std::max(max_len, L);
+        }
+    }
+    for (const auto& [k, e] : edges) {
+        if (e.count > 2) ++out.non_manifold_edges;
+        if (e.net != 0)  ++out.boundary_edges;
+    }
+    // An edge joins the two triangles that share it. Where more meet, two
+    // walls only touch: material does not pass through a line, so pieces
+    // that meet along one are separate.
+    for (std::uint32_t t = 0; t < tris; ++t) {
+        if (degenerate(t)) continue;
+        for (int k = 0; k < 3; ++k) {
+            const auto& e =
+                edges[edge_key(corner(t, k), corner(t, (k + 1) % 3))];
+            if (e.count == 2) shells.unite(e.tri, t);
+        }
+    }
+    out.min_edge_len_mm = (min_len == kInf) ? 0 : min_len;
+    out.max_edge_len_mm = max_len;
+    out.manifold        = (out.non_manifold_edges == 0);
+    // Two solids that meet along an edge share it four ways and are still
+    // closed, so what counts is that every triangle along an edge is
+    // answered by one running back.
+    out.watertight      = out.boundary_edges == 0 && !edges.empty();
+
+    // ── Shells and the volume each encloses ────────────────────────
+    struct Shell {
+        double volume = 0, area = 0;
+        bool   closed = true;
+        std::uint32_t first = 0;    // its first triangle
+    };
+    std::map<std::uint32_t, Shell> parts;
+    for (std::uint32_t t = 0; t < tris; ++t) {
+        if (degenerate(t)) continue;
+        const auto& v0 = mesh.vertices[mesh.indices[3 * t]];
+        const auto& v1 = mesh.vertices[mesh.indices[3 * t + 1]];
+        const auto& v2 = mesh.vertices[mesh.indices[3 * t + 2]];
+        const auto [shell, fresh] = parts.try_emplace(shells.find(t));
+        if (fresh) shell->second.first = t;
+        const double area = (v1 - v0).cross(v2 - v0).length() / 2;
+        shell->second.volume += v0.dot(v1.cross(v2)) / 6;
+        shell->second.area   += area;
+        out.area             += area;
+    }
+    out.shell_count = static_cast<std::uint32_t>(parts.size());
+    for (const auto& [root, s] : parts) out.volume += s.volume;
+
+    // Only a shell that is closed by itself is a body. The others are parts
+    // of a surface that a sheet of no thickness runs into; a shell that is
+    // closed and holds nothing is such a sheet too.
+    if (out.watertight) {
+        std::map<std::pair<std::uint64_t, std::uint32_t>, int> net;
+        for (std::uint32_t t = 0; t < tris; ++t) {
+            if (degenerate(t)) continue;
+            for (int k = 0; k < 3; ++k) {
+                const auto a = corner(t, k), b = corner(t, (k + 1) % 3);
+                const auto key = edge_key(a, b);
+                if (edges[key].count > 2) {
+                    net[{ key, shells.find(t) }] += (a < b) ? 1 : -1;
+                }
+            }
+        }
+        auto see_sheet = [&](Vec3 at) {
+            if (!out.sheet_at) out.sheet_at = { at.x, at.y, at.z };
+        };
+        for (const auto& [where, n] : net) {
+            if (n == 0) continue;
+            parts[where.second].closed = false;
+            // The middle of this edge is on the sheet.
+            const auto t = edges[where.first].tri;
+            for (int k = 0; k < 3; ++k) {
+                if (edge_key(corner(t, k), corner(t, (k + 1) % 3)) != where.first) {
+                    continue;
+                }
+                see_sheet((mesh.vertices[mesh.indices[3 * t + k]] +
+                           mesh.vertices[mesh.indices[3 * t + (k + 1) % 3]]) / 2);
+            }
+        }
+        for (const auto& [root, s] : parts) {
+            const bool holds = std::fabs(s.volume) >
+                               1e-9 * s.area * out.max_edge_len_mm;
+            if (s.closed && holds) {
+                if (s.volume > 0) ++out.body_count;
+            } else {
+                see_sheet(mesh.vertices[mesh.indices[3 * s.first]]);
+            }
+        }
+    }
+
+    // ── Genus estimate (largest shell only, closed manifold) ──────
+    // χ = V - E + F. For a closed orientable surface χ = 2 - 2g.
+    out.genus_estimate = -1;
+    if (out.watertight) {
+        std::map<std::uint32_t, std::uint32_t> shell_size;
+        for (std::uint32_t t = 0; t < tris; ++t) {
+            if (!degenerate(t)) ++shell_size[shells.find(t)];
+        }
+        std::uint32_t big_root = 0, big_n = 0;
+        for (const auto& [r, n] : shell_size) {
+            if (n > big_n) { big_n = n; big_root = r; }
+        }
+        std::unordered_set<std::uint32_t> big_verts;
+        std::unordered_set<std::uint64_t> big_edges;
+        for (std::uint32_t t = 0; t < tris; ++t) {
+            if (degenerate(t) || shells.find(t) != big_root) continue;
+            for (int k = 0; k < 3; ++k) {
+                big_verts.insert(corner(t, k));
+                big_edges.insert(edge_key(corner(t, k), corner(t, (k + 1) % 3)));
+            }
+        }
+        const int chi = static_cast<int>(big_verts.size())
+                      - static_cast<int>(big_edges.size())
+                      + static_cast<int>(big_n);
+        if ((2 - chi) % 2 == 0) out.genus_estimate = (2 - chi) / 2;
+    }
+    return out;
+}
 
 // ─── Mass properties ─────────────────────────────────────────────────
 //
@@ -289,7 +433,8 @@ MassProperties flat_mass_properties(const FlatMesh& mesh,
         Ixz_c, Iyz_c, Izz_c,
     };
 
-    out.is_watertight = (degenerate == 0 && ntri > 0);
+    out.is_watertight = out.volume_mm3 > 0 &&
+                        flat_topology_adjacency(mesh).watertight;
 
     if (density_kg_per_m3 > 0) {
         // mm³ → m³: multiply by 1e-9.
@@ -607,7 +752,6 @@ FlatTopology flat_topology(const FlatMesh& mesh, const Document& doc) {
 
     struct Acc {
         std::uint64_t triangles    = 0;
-        double        volume_mm3   = 0;
         double        surface_area = 0;
         std::array<double, 3> bbox_min{  kInf,  kInf,  kInf };
         std::array<double, 3> bbox_max{ -kInf, -kInf, -kInf };
@@ -659,7 +803,6 @@ FlatTopology flat_topology(const FlatMesh& mesh, const Document& doc) {
             const auto nid = mesh.triangle_node[t];
             auto& a = by_node[nid];
             a.triangles    += 1;
-            a.volume_mm3   += vol6;
             a.surface_area += area2;
             extend(a.bbox_min, a.bbox_max, v0.x, v0.y, v0.z);
             extend(a.bbox_min, a.bbox_max, v1.x, v1.y, v1.z);
@@ -680,7 +823,6 @@ FlatTopology flat_topology(const FlatMesh& mesh, const Document& doc) {
         FlatTopology::Element e;
         e.node_id      = id;
         e.triangles    = a.triangles;
-        e.volume_mm3   = a.volume_mm3 / 6.0;
         e.surface_area_mm2 = a.surface_area * 0.5;
         e.bbox_min = a.bbox_min;
         e.bbox_max = a.bbox_max;
@@ -700,48 +842,14 @@ FlatTopology flat_topology(const FlatMesh& mesh, const Document& doc) {
 DiffReport flat_diff(const FlatEvalResult& a, const FlatEvalResult& b) {
     DiffReport out;
 
-    auto props = [](const FlatMesh& m) {
-        // Cheap whole-mesh aggregates (volume, surface, COM). Cheaper
-        // than calling flat_mass_properties since we don't need the
-        // full inertia tensor.
-        double vol6 = 0, area2 = 0;
-        double mx = 0, my = 0, mz = 0;
-        const std::size_t ntri = m.indices.size() / 3;
-        for (std::size_t t = 0; t < ntri; ++t) {
-            const auto i0 = m.indices[t * 3 + 0];
-            const auto i1 = m.indices[t * 3 + 1];
-            const auto i2 = m.indices[t * 3 + 2];
-            if (i0 >= m.vertices.size() ||
-                i1 >= m.vertices.size() ||
-                i2 >= m.vertices.size()) continue;
-            const auto& v0 = m.vertices[i0];
-            const auto& v1 = m.vertices[i1];
-            const auto& v2 = m.vertices[i2];
-            const double cx = v1.y * v2.z - v1.z * v2.y;
-            const double cy = v1.z * v2.x - v1.x * v2.z;
-            const double cz = v1.x * v2.y - v1.y * v2.x;
-            const double v6 = v0.x * cx + v0.y * cy + v0.z * cz;
-            vol6 += v6;
-            mx += (v0.x + v1.x + v2.x) * 0.25 * v6;
-            my += (v0.y + v1.y + v2.y) * 0.25 * v6;
-            mz += (v0.z + v1.z + v2.z) * 0.25 * v6;
-            const double e1x = v1.x - v0.x, e1y = v1.y - v0.y, e1z = v1.z - v0.z;
-            const double e2x = v2.x - v0.x, e2y = v2.y - v0.y, e2z = v2.z - v0.z;
-            area2 += std::sqrt(
-                (e1y * e2z - e1z * e2y) * (e1y * e2z - e1z * e2y) +
-                (e1z * e2x - e1x * e2z) * (e1z * e2x - e1x * e2z) +
-                (e1x * e2y - e1y * e2x) * (e1x * e2y - e1y * e2x));
+    auto volume = [](const FlatMesh& m) {
+        double six_times = 0;
+        for (std::size_t t = 0; t < m.triangle_count(); ++t) {
+            const auto* i = &m.indices[3 * t];
+            six_times += m.vertices[i[0]].dot(
+                m.vertices[i[1]].cross(m.vertices[i[2]]));
         }
-        const double vol = vol6 / 6.0;
-        const double area = area2 * 0.5;
-        std::array<double, 3> com{ 0, 0, 0 };
-        if (std::fabs(vol) > 1e-12) {
-            // M_x in the formula above is moment about origin without
-            // the leading 1/6 factor; divide by vol6 (also un-1/6'd).
-            com = { mx / vol6, my / vol6, mz / vol6 };
-        }
-        return std::tuple<double, double, std::array<double, 3>, std::uint64_t>{
-            vol, area, com, ntri };
+        return six_times / 6;
     };
 
     // Index parts by name.
@@ -756,34 +864,215 @@ DiffReport flat_diff(const FlatEvalResult& a, const FlatEvalResult& b) {
     for (const auto& name : names) {
         DiffEntry e;
         e.part = name;
-        std::array<double, 3> com_a{}, com_b{};
         if (auto it = by_a.find(name); it != by_a.end()) {
             e.in_a = true;
-            const auto& m = a.parts[it->second].mesh;
-            auto [vol, area, com, ntri] = props(m);
-            e.volume_a    = vol;
-            e.surface_a   = area;
-            e.triangles_a = ntri;
-            com_a = com;
-            out.total_volume_a += vol;
+            e.volume_a = volume(a.parts[it->second].mesh);
+            out.total_volume_a += e.volume_a;
         }
         if (auto it = by_b.find(name); it != by_b.end()) {
             e.in_b = true;
-            const auto& m = b.parts[it->second].mesh;
-            auto [vol, area, com, ntri] = props(m);
-            e.volume_b    = vol;
-            e.surface_b   = area;
-            e.triangles_b = ntri;
-            com_b = com;
-            out.total_volume_b += vol;
+            e.volume_b = volume(b.parts[it->second].mesh);
+            out.total_volume_b += e.volume_b;
         }
         if (e.in_a && e.in_b) {
-            e.center_shift_mm = std::sqrt(
-                (com_a[0] - com_b[0]) * (com_a[0] - com_b[0]) +
-                (com_a[1] - com_b[1]) * (com_a[1] - com_b[1]) +
-                (com_a[2] - com_b[2]) * (com_a[2] - com_b[2]));
+            const auto& ma = a.parts[by_a[name]].mesh;
+            const auto& mb = b.parts[by_b[name]].mesh;
+            auto same = [](Vec3 l, Vec3 r) {
+                return l.x == r.x && l.y == r.y && l.z == r.z;
+            };
+            if (ma.indices == mb.indices &&
+                std::equal(ma.vertices.begin(), ma.vertices.end(),
+                           mb.vertices.begin(), mb.vertices.end(), same)) {
+                e.comparable = true;
+            } else if (const auto sa = detail::solid_of(ma),
+                                  sb = detail::solid_of(mb);
+                       sa && sb) {
+                e.comparable = true;
+                e.differing_volume = std::max(
+                    0.0, sa->Volume() + sb->Volume() -
+                             2 * (*sa ^ *sb).Volume());
+            }
         }
         out.entries.push_back(std::move(e));
+    }
+    return out;
+}
+
+// ─── Surface distance ────────────────────────────────────────────────
+namespace {
+
+struct Tri {
+    Vec3 p[3];
+    Vec3 lo, hi;        // bounding box
+};
+
+// The triangles of `mesh`, or only those that `element` produced.
+std::vector<Tri> triangles_of(const FlatMesh& mesh,
+                              std::optional<std::uint32_t> element = {}) {
+    std::vector<Tri> out;
+    const std::size_t n = mesh.triangle_count();
+    if (element && mesh.triangle_node.size() != n) return out;
+    for (std::size_t t = 0; t < n; ++t) {
+        if (element && mesh.triangle_node[t] != *element) continue;
+        Tri tri;
+        for (int k = 0; k < 3; ++k) {
+            const auto i = mesh.indices[3 * t + k];
+            if (i >= mesh.vertices.size()) break;
+            tri.p[k] = mesh.vertices[i];
+            if (k == 2) {
+                tri.lo = { std::min({ tri.p[0].x, tri.p[1].x, tri.p[2].x }),
+                           std::min({ tri.p[0].y, tri.p[1].y, tri.p[2].y }),
+                           std::min({ tri.p[0].z, tri.p[1].z, tri.p[2].z }) };
+                tri.hi = { std::max({ tri.p[0].x, tri.p[1].x, tri.p[2].x }),
+                           std::max({ tri.p[0].y, tri.p[1].y, tri.p[2].y }),
+                           std::max({ tri.p[0].z, tri.p[1].z, tri.p[2].z }) };
+                out.push_back(tri);
+            }
+        }
+    }
+    return out;
+}
+
+double box_distance_sq(const Tri& a, const Tri& b) {
+    auto gap = [](double lo1, double hi1, double lo2, double hi2) {
+        return std::max({ 0.0, lo1 - hi2, lo2 - hi1 });
+    };
+    const double dx = gap(a.lo.x, a.hi.x, b.lo.x, b.hi.x);
+    const double dy = gap(a.lo.y, a.hi.y, b.lo.y, b.hi.y);
+    const double dz = gap(a.lo.z, a.hi.z, b.lo.z, b.hi.z);
+    return dx * dx + dy * dy + dz * dz;
+}
+
+// Closest point of a triangle to `p` (Ericson, Real-Time Collision
+// Detection, 5.1.5).
+Vec3 closest_on_triangle(Vec3 p, const Tri& t) {
+    const Vec3 a = t.p[0], b = t.p[1], c = t.p[2];
+    const Vec3 ab = b - a, ac = c - a, ap = p - a;
+    const double d1 = ab.dot(ap), d2 = ac.dot(ap);
+    if (d1 <= 0 && d2 <= 0) return a;
+    const Vec3 bp = p - b;
+    const double d3 = ab.dot(bp), d4 = ac.dot(bp);
+    if (d3 >= 0 && d4 <= d3) return b;
+    const double vc = d1 * d4 - d3 * d2;
+    if (vc <= 0 && d1 >= 0 && d3 <= 0) return a + ab * (d1 / (d1 - d3));
+    const Vec3 cp = p - c;
+    const double d5 = ab.dot(cp), d6 = ac.dot(cp);
+    if (d6 >= 0 && d5 <= d6) return c;
+    const double vb = d5 * d2 - d1 * d6;
+    if (vb <= 0 && d2 >= 0 && d6 <= 0) return a + ac * (d2 / (d2 - d6));
+    const double va = d3 * d6 - d5 * d4;
+    if (va <= 0 && (d4 - d3) >= 0 && (d5 - d6) >= 0) {
+        return b + (c - b) * ((d4 - d3) / ((d4 - d3) + (d5 - d6)));
+    }
+    const double denom = va + vb + vc;
+    return a + ab * (vb / denom) + ac * (vc / denom);
+}
+
+// Closest points of segments p1-q1 and p2-q2 (Ericson 5.1.9).
+std::pair<Vec3, Vec3> closest_on_segments(Vec3 p1, Vec3 q1, Vec3 p2, Vec3 q2) {
+    const Vec3 d1 = q1 - p1, d2 = q2 - p2, r = p1 - p2;
+    const double a = d1.length_sq(), e = d2.length_sq(), f = d2.dot(r);
+    double s = 0, t = 0;
+    if (a > 0 && e > 0) {
+        const double b = d1.dot(d2), c = d1.dot(r);
+        const double denom = a * e - b * b;
+        if (denom > 0) s = std::clamp((b * f - c * e) / denom, 0.0, 1.0);
+        t = (b * s + f) / e;
+        if (t < 0)      { t = 0; s = std::clamp(-c / a, 0.0, 1.0); }
+        else if (t > 1) { t = 1; s = std::clamp((b - c) / a, 0.0, 1.0); }
+    } else if (a > 0) {
+        s = std::clamp(-d1.dot(r) / a, 0.0, 1.0);
+    } else if (e > 0) {
+        t = std::clamp(f / e, 0.0, 1.0);
+    }
+    return { p1 + d1 * s, p2 + d2 * t };
+}
+
+// Where segment p-q passes through the inside of a triangle.
+std::optional<Vec3> segment_through_triangle(Vec3 p, Vec3 q, const Tri& t) {
+    const Vec3 a = t.p[0], b = t.p[1], c = t.p[2];
+    const Vec3 n = (b - a).cross(c - a);
+    const double dp = n.dot(p - a), dq = n.dot(q - a);
+    if (dp * dq > 0 || dp == dq) return std::nullopt;
+    const Vec3 x = p + (q - p) * (dp / (dp - dq));
+    if ((b - a).cross(x - a).dot(n) < 0 || (c - b).cross(x - b).dot(n) < 0 ||
+        (a - c).cross(x - c).dot(n) < 0) {
+        return std::nullopt;
+    }
+    return x;
+}
+
+struct Closest {
+    double dist_sq;
+    Vec3   a, b;
+    bool   found = false;
+
+    void offer(Vec3 pa, Vec3 pb) {
+        const double d = (pa - pb).length_sq();
+        if (d < dist_sq) { dist_sq = d; a = pa; b = pb; found = true; }
+    }
+};
+
+void closest_of_triangles(const Tri& s, const Tri& t, Closest& best) {
+    for (int i = 0; i < 3; ++i) {
+        best.offer(s.p[i], closest_on_triangle(s.p[i], t));
+        best.offer(closest_on_triangle(t.p[i], s), t.p[i]);
+        for (int j = 0; j < 3; ++j) {
+            const auto [pa, pb] = closest_on_segments(
+                s.p[i], s.p[(i + 1) % 3], t.p[j], t.p[(j + 1) % 3]);
+            best.offer(pa, pb);
+        }
+        if (auto x = segment_through_triangle(s.p[i], s.p[(i + 1) % 3], t)) {
+            best.offer(*x, *x);
+        }
+        if (auto x = segment_through_triangle(t.p[i], t.p[(i + 1) % 3], s)) {
+            best.offer(*x, *x);
+        }
+    }
+}
+
+// Every pair is a candidate, but a pair whose boxes are further apart than
+// the best so far is skipped, and `b` sorted along x lets a run of them be
+// skipped at once.
+std::optional<SurfaceDistance> min_distance(const std::vector<Tri>& a,
+                                            std::vector<Tri> b, double limit) {
+    if (a.empty() || b.empty()) return std::nullopt;
+    std::sort(b.begin(), b.end(),
+              [](const Tri& l, const Tri& r) { return l.lo.x < r.lo.x; });
+    Closest best{ limit * limit, {}, {} };
+    for (const auto& s : a) {
+        for (const auto& t : b) {
+            const double dx = t.lo.x - s.hi.x;
+            if (dx > 0 && dx * dx >= best.dist_sq) break;
+            if (box_distance_sq(s, t) >= best.dist_sq) continue;
+            closest_of_triangles(s, t, best);
+        }
+        if (best.found && best.dist_sq == 0) break;
+    }
+    if (!best.found) return std::nullopt;
+    return SurfaceDistance{ std::sqrt(best.dist_sq), best.a, best.b };
+}
+
+}  // namespace
+
+std::optional<SurfaceDistance> flat_min_distance(const FlatMesh& a,
+                                                 const FlatMesh& b,
+                                                 double limit) {
+    return min_distance(triangles_of(a), triangles_of(b), limit);
+}
+
+FlatMesh merged_mesh(const std::vector<FlatEvalResult::Part>& parts) {
+    FlatMesh out;
+    for (const auto& p : parts) {
+        const auto base = static_cast<std::uint32_t>(out.vertices.size());
+        const auto& m = p.mesh;
+        out.vertices.insert(out.vertices.end(), m.vertices.begin(),
+                            m.vertices.end());
+        out.normals.insert(out.normals.end(), m.normals.begin(),
+                           m.normals.end());
+        for (const auto i : m.indices) out.indices.push_back(base + i);
+        out.triangle_node.insert(out.triangle_node.end(),
+                                 m.triangle_node.begin(), m.triangle_node.end());
     }
     return out;
 }
@@ -901,7 +1190,7 @@ MeasureResult flat_measure(const FlatMesh& mesh,
         // Single pass over the cross-product collects min/sum/max.
         // Brute-force O(|A|*|B|); fine for the per-element scale most
         // probes operate at (rarely more than a few hundred verts).
-        double best = kInf;
+        double best = kInf;   // vertex to vertex
         double worst = 0;
         double sum = 0;
         std::uint64_t count = 0;
@@ -921,7 +1210,17 @@ MeasureResult flat_measure(const FlatMesh& mesh,
         }
         it.pair_count = count;
         switch (p.kind) {
-            case MeasureKind::DistanceMin:  it.distance = best; break;
+            case MeasureKind::DistanceMin: {
+                const auto d = min_distance(triangles_of(mesh, p.element_a),
+                                            triangles_of(mesh, p.element_b),
+                                            kInf);
+                it.distance  = d ? d->distance : best;
+                if (d) {
+                    it.closest_a = { d->a.x, d->a.y, d->a.z };
+                    it.closest_b = { d->b.x, d->b.y, d->b.z };
+                }
+                break;
+            }
             case MeasureKind::DistanceMax:  it.distance = worst; break;
             case MeasureKind::DistanceMean:
                 it.distance = (count > 0) ? sum / static_cast<double>(count) : 0;
@@ -934,365 +1233,527 @@ MeasureResult flat_measure(const FlatMesh& mesh,
     return out;
 }
 
-// ─── Cylindrical-feature inventory ───────────────────────────────────
+// ─── Hole inventory ──────────────────────────────────────────────────
 namespace {
 
-// Find the nearest ancestor of node `idx` whose type is in `wanted`.
-// Returns NO_NODE if no such ancestor exists. Walks via the parent
-// chain and stops once we reach the document root.
-std::uint32_t nearest_ancestor_of(const Document& doc,
-                                  std::uint32_t idx,
-                                  std::initializer_list<NodeType> wanted)
-{
-    std::uint32_t cur = doc.nodes[idx].parent;
-    while (cur != NO_NODE) {
-        const auto t = doc.nodes[cur].type;
-        for (auto w : wanted) if (w == t) return cur;
-        cur = doc.nodes[cur].parent;
+bool is_circle_extrude(const Document& doc, std::uint32_t idx) {
+    if (idx >= doc.nodes.size() || doc.nodes[idx].type != NodeType::Extrude) {
+        return false;
     }
-    return NO_NODE;
+    int circles = 0, others = 0;
+    for (const auto& c : doc.children(idx)) {
+        if (c.dead) continue;
+        (c.type == NodeType::Circle ? circles : others)++;
+    }
+    return circles == 1 && others == 0;
 }
 
-// Walk up from `idx` to find the enclosing <part>, returning its
-// PartAttrs::name (or empty if no <part> ancestor — e.g. inside a
-// <def>; the def name is reported instead).
-std::string find_owner_label(const Document& doc, std::uint32_t idx) {
-    std::uint32_t cur = doc.nodes[idx].parent;
-    while (cur != NO_NODE) {
-        const auto& n = doc.nodes[cur];
-        if (n.type == NodeType::Part) {
-            return std::get<PartAttrs>(n.attrs).name;
-        }
-        if (n.type == NodeType::Def) {
-            return "<def:" + std::get<DefAttrs>(n.attrs).name + ">";
-        }
-        cur = n.parent;
-    }
-    return "";
-}
-
-// Determine the role of a circle-extruded-into-difference. The circle
-// is "drilled" (subtracted from a body) when the enclosing <difference>
-// has it as a non-first child. When the circle is the first child of
-// the <difference>, it's the body the difference subtracts FROM —
-// that's not really a hole, so we skip those.
-//
-// Returns "drilled" or "" when not a hole.
-std::string classify_diff_role(const Document& doc, std::uint32_t circle_idx,
-                                std::uint32_t diff_idx) {
-    // Walk children of diff_idx in order; what's the position of the
-    // ancestor that's a direct child of diff_idx?
-    std::uint32_t up = circle_idx;
-    while (doc.nodes[up].parent != diff_idx) {
-        up = doc.nodes[up].parent;
-        if (up == NO_NODE) return "";
-    }
-    // up is now the direct child of diff_idx that contains our circle.
-    std::uint32_t child = doc.nodes[diff_idx].first_child;
-    if (child == up) return "";   // circle is in the FIRST child = the body
-    return "drilled";
-}
-
-// ── Direction-vector resolver for <extrude direction=…> + ancestor groups
-//
-// We deliberately do NOT lean on the engine's `parse_transform_string`
-// helper (it lives in an anonymous namespace inside flat_evaluator.cpp).
-// Holes only need the rotational part of each ancestor `<group transform>`;
-// translation and scale don't change the extrude axis. So we parse the
-// transform string ourselves and only handle `rotate(deg, ax, ay, az)`
-// — every other op is a no-op for the direction we're tracking.
-
-struct AxisVec {
-    double x = 0, y = 0, z = 1;
+// A cylindrical wall a circle cutter left in the material.
+struct Bore {
+    std::uint32_t node = 0;     // the cutter
+    Vec3   axis;
+    Vec3   centre;              // a point on the axis
+    Vec3   edge;                // from there to a corner of the wall
+    double radius = 0;
+    double lo = 0, hi = 0;      // extent of the wall along the axis
+    bool   notch = false;       // goes less than half way round
+    bool   floor_lo = false, floor_hi = false;
 };
 
-AxisVec parse_local_direction(const std::string& s) {
-    // Empty / default → +z. Single-axis aliases use SVG-ish notation.
-    if (s.empty())                  return { 0, 0, 1 };
-    if (s == "+x" || s == "x")      return { 1, 0, 0 };
-    if (s == "-x")                  return { -1, 0, 0 };
-    if (s == "+y" || s == "y")      return { 0, 1, 0 };
-    if (s == "-y")                  return { 0, -1, 0 };
-    if (s == "+z" || s == "z")      return { 0, 0, 1 };
-    if (s == "-z")                  return { 0, 0, -1 };
-    // Could be a "x y z" tuple. Split on whitespace / commas and parse
-    // each component via parse_double_strict — the rest of the engine
-    // standardised on the locale-neutral helper specifically so a host
-    // with ',' as its locale's decimal separator (de_DE, fr_FR, …)
-    // doesn't truncate the first '.' in `0.0 0.0 1.0`.
-    AxisVec v{ 0, 0, 1 };
-    std::vector<double> nums;
-    std::size_t i = 0;
-    while (i < s.size() && nums.size() < 3) {
-        while (i < s.size() && (s[i] == ',' ||
-               std::isspace(static_cast<unsigned char>(s[i])))) ++i;
-        const std::size_t start = i;
-        while (i < s.size() && s[i] != ',' &&
-               !std::isspace(static_cast<unsigned char>(s[i]))) ++i;
-        if (start == i) break;
-        auto parsed = ::cadml::parse_double_strict(s.substr(start, i - start));
-        if (!parsed) return v;     // bad input → keep default +z
-        nums.push_back(*parsed);
-    }
-    if (nums.size() == 3) {
-        const double x = nums[0], y = nums[1], z = nums[2];
-        const double L = std::sqrt(x * x + y * y + z * z);
-        if (L > 1e-12) { v = { x / L, y / L, z / L }; }
-    }
-    return v;
+// Two directions square to `axis` and to each other.
+std::pair<Vec3, Vec3> square_to(Vec3 axis) {
+    const Vec3 helper = std::fabs(axis.x) < 0.9 ? Vec3{ 1, 0, 0 }
+                                                : Vec3{ 0, 1, 0 };
+    const Vec3 u = axis.cross(helper).normalized();
+    return { u, axis.cross(u) };
 }
 
-AxisVec rotate_around(AxisVec v, double deg, double ax, double ay, double az) {
-    const double L = std::sqrt(ax * ax + ay * ay + az * az);
-    if (L < 1e-12) return v;
-    ax /= L; ay /= L; az /= L;
-    const double rad = deg * 3.14159265358979323846 / 180.0;
-    const double c = std::cos(rad), s = std::sin(rad), k = 1.0 - c;
-    // Rodrigues' rotation matrix applied to v.
-    const double xx = c + ax * ax * k;
-    const double xy = ax * ay * k - az * s;
-    const double xz = ax * az * k + ay * s;
-    const double yx = ay * ax * k + az * s;
-    const double yy = c + ay * ay * k;
-    const double yz = ay * az * k - ax * s;
-    const double zx = az * ax * k - ay * s;
-    const double zy = az * ay * k + ax * s;
-    const double zz = c + az * az * k;
-    return {
-        xx * v.x + xy * v.y + xz * v.z,
-        yx * v.x + yy * v.y + yz * v.z,
-        zx * v.x + zy * v.y + zz * v.z,
-    };
-}
-
-// Apply just the rotate(...) calls in a transform string to `v`. SVG
-// transform composition is left-to-right in TEXT, but in MATRIX terms
-// the leftmost op is the outermost (last applied to a local point).
-// So for `rotate(A) rotate(B)`, the engine builds M = R_A * R_B and
-// applies M to a local point: M * p = R_A * (R_B * p) — R_B fires
-// FIRST. To stay in lock-step with the evaluator's
-// parse_transform_string, we collect rotations left-to-right and
-// apply them in REVERSE order to the axis vector.
-AxisVec apply_transform_rotations(AxisVec v, const std::string& transform,
-                                  ExpressionEvaluator& expr_ev) {
-    // Collected rotation / mirror ops in text (left-to-right) order.
-    // We apply them in reverse so the composition matches the
-    // evaluator's matrix-chain semantics. `mirror(ax, ay, az)` flips
-    // the axis vector across the plane normal to (ax, ay, az); the
-    // hole-axis report must follow that flip or it disagrees with
-    // the rendered geometry for any mirrored assembly.
-    struct PendingOp {
-        bool   is_mirror = false;
-        double deg = 0, ax = 0, ay = 0, az = 0;
-    };
-    std::vector<PendingOp> rots;
-
-    std::size_t pos = 0;
-    auto skip_ws = [&]() { while (pos < transform.size() &&
-                                  std::isspace(static_cast<unsigned char>(transform[pos]))) ++pos; };
-    while (pos < transform.size()) {
-        skip_ws();
-        if (pos >= transform.size()) break;
-        const std::size_t name_start = pos;
-        while (pos < transform.size() &&
-               std::isalpha(static_cast<unsigned char>(transform[pos]))) ++pos;
-        const std::string name(
-            transform.substr(name_start, pos - name_start));
-        skip_ws();
-        if (pos >= transform.size() || transform[pos] != '(') break;
-        ++pos;
-        const std::size_t args_start = pos;
-        int depth = 1;
-        while (pos < transform.size() && depth > 0) {
-            if (transform[pos] == '(') ++depth;
-            else if (transform[pos] == ')') --depth;
-            if (depth > 0) ++pos;
-        }
-        const std::string args_text(
-            transform.substr(args_start, pos - args_start));
-        if (pos < transform.size()) ++pos;   // step past ')'
-        if (name != "rotate" && name != "mirror")
-            continue;                          // ignore translate / scale
-
-        // Split args on ',' or whitespace, evaluate each as expression.
-        std::vector<double> args;
-        std::string buf;
-        auto flush = [&]() {
-            if (buf.empty()) return;
-            std::vector<ExpressionError> errs;
-            auto val = expr_ev.evaluate_number(buf, SourceRange{}, errs);
-            if (val.has_value()) args.push_back(*val);
-            buf.clear();
-        };
-        for (char c : args_text) {
-            if (c == ',' || std::isspace(static_cast<unsigned char>(c))) flush();
-            else buf.push_back(c);
-        }
-        flush();
-        if (name == "rotate") {
-            if (args.size() == 4) {
-                rots.push_back({false, args[0], args[1], args[2], args[3]});
-            } else if (args.size() == 1) {
-                // SVG-style 2D rotate; CADML rotates about Z by convention.
-                rots.push_back({false, args[0], 0, 0, 1});
+// Where the finished part crosses two lines along each bore, one in its
+// middle and one beside its wall: `up` where one that goes along the axis
+// comes out of the material.
+struct Crossing { double along; bool up; };
+struct Across { std::vector<Crossing> middle, side; };
+std::vector<Across> crossings(const FlatMesh& mesh,
+                              const std::vector<Bore>& bores) {
+    std::vector<Across> out(bores.size());
+    // Holes with one axis are looked up together, by their place along `u`.
+    struct Line { double x, y; std::vector<Crossing>* met; };
+    std::vector<std::pair<Vec3, std::vector<Line>>> groups;
+    for (std::size_t i = 0; i < bores.size(); ++i) {
+        const auto& b = bores[i];
+        auto group = std::find_if(groups.begin(), groups.end(), [&](const auto& g) {
+            return g.first.dot(b.axis) > 1 - 1e-15;
+        });
+        if (group == groups.end()) group = groups.insert(group, { b.axis, {} });
+        const auto [u, v] = square_to(group->first);
+        const double x = b.centre.dot(u), y = b.centre.dot(v);
+        const double ex = b.edge.dot(u), ey = b.edge.dot(v);
+        // Beside the centre and beside the corner's own line, where edges
+        // of a floor like to run.
+        group->second.push_back({ x + 0.0123 * b.radius, y + 0.0071 * b.radius,
+                                  &out[i].middle });
+        group->second.push_back({ x + 0.98 * ex - 0.0031 * ey,
+                                  y + 0.98 * ey + 0.0031 * ex, &out[i].side });
+    }
+    for (auto& [axis, lines] : groups) {
+        const auto [u, v] = square_to(axis);
+        std::sort(lines.begin(), lines.end(),
+                  [](const Line& l, const Line& r) { return l.x < r.x; });
+        for (std::size_t t = 0; t < mesh.triangle_count(); ++t) {
+            double x[3], y[3], z[3];
+            for (int k = 0; k < 3; ++k) {
+                const Vec3& p = mesh.vertices[mesh.indices[3 * t + k]];
+                x[k] = p.dot(u); y[k] = p.dot(v); z[k] = p.dot(axis);
             }
-        } else if (name == "mirror" && args.size() == 3) {
-            rots.push_back({true, 0, args[0], args[1], args[2]});
+            const double twice = (x[1] - x[0]) * (y[2] - y[0]) -
+                                 (x[2] - x[0]) * (y[1] - y[0]);
+            if (twice == 0) continue;
+            const auto [left, right] = std::minmax({ x[0], x[1], x[2] });
+            for (auto l = std::lower_bound(lines.begin(), lines.end(), left,
+                     [](const Line& a, double at) { return a.x < at; });
+                 l != lines.end() && l->x <= right; ++l) {
+                double along = 0;
+                bool inside = true;
+                for (int k = 0; k < 3 && inside; ++k) {
+                    const int a = (k + 1) % 3, b = (k + 2) % 3;
+                    const double share = ((x[a] - l->x) * (y[b] - l->y) -
+                                          (x[b] - l->x) * (y[a] - l->y)) / twice;
+                    inside = share >= 0;
+                    along += share * z[k];
+                }
+                if (inside) l->met->push_back({ along, twice > 0 });
+            }
         }
     }
-    // Apply in reverse: the rightmost text op is applied to the local
-    // vector FIRST, then each leftward op wraps the previous result.
-    for (auto it = rots.rbegin(); it != rots.rend(); ++it) {
-        if (it->is_mirror) {
-            // Householder reflection across the plane normal to
-            // (ax, ay, az): v' = v - 2 (v·n) n / |n|².
-            const double nx = it->ax, ny = it->ay, nz = it->az;
-            const double n2 = nx * nx + ny * ny + nz * nz;
-            if (n2 < 1e-30) continue;
-            const double dot = (v.x * nx + v.y * ny + v.z * nz) / n2;
-            v.x -= 2 * dot * nx;
-            v.y -= 2 * dot * ny;
-            v.z -= 2 * dot * nz;
+    return out;
+}
+
+// The stretches of [lo, hi] that a line runs outside the material.
+using Stretch = std::pair<double, double>;
+std::vector<Stretch> open_along(std::vector<Crossing> met, double lo, double hi) {
+    std::sort(met.begin(), met.end(),
+              [](const Crossing& l, const Crossing& r) { return l.along < r.along; });
+    std::vector<Stretch> out;
+    double from = -kInf;
+    for (const auto& c : met) {
+        if (c.up) {
+            from = c.along;
         } else {
-            v = rotate_around(v, it->deg, it->ax, it->ay, it->az);
+            out.push_back({ from, c.along });
+            from = kInf;
         }
     }
-    return v;
+    if (from < kInf) out.push_back({ from, kInf });
+    for (auto& [begin, end] : out) {
+        begin = std::max(begin, lo);
+        end   = std::min(end, hi);
+    }
+    out.erase(std::remove_if(out.begin(), out.end(),
+                  [](const Stretch& s) { return s.second <= s.first; }),
+              out.end());
+    return out;
 }
 
-// Convert a unit direction vector to a human label. Dominant axis
-// (component > 0.95) → "+x"/"-x"/.../etc. Otherwise emit a
-// 2-decimal vector tuple as a stable, human-readable fallback.
-std::string axis_label(AxisVec v) {
-    const double L = std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
-    if (L < 1e-12) return "+z";
-    v.x /= L; v.y /= L; v.z /= L;
-    constexpr double kDom = 0.95;
-    if (std::fabs(v.x) >= kDom) return v.x > 0 ? "+x" : "-x";
-    if (std::fabs(v.y) >= kDom) return v.y > 0 ? "+y" : "-y";
-    if (std::fabs(v.z) >= kDom) return v.z > 0 ? "+z" : "-z";
-    char buf[48];
-    std::snprintf(buf, sizeof(buf), "(%+.2f, %+.2f, %+.2f)", v.x, v.y, v.z);
-    return buf;
+// The holes a wall leaves. A solid that stands across it, put there after
+// the cut, closes it or makes two of it; one that fills only the middle, as
+// the post in a ring groove does, leaves it open at the side.
+std::vector<Bore> open_stretches(const Bore& wall, const Across& across) {
+    const double close = 1e-6 * (wall.hi - wall.lo + wall.radius);
+    auto open = open_along(across.middle, wall.lo, wall.hi);
+    const auto side = open_along(across.side, wall.lo, wall.hi);
+    open.insert(open.end(), side.begin(), side.end());
+    std::sort(open.begin(), open.end());
+    std::vector<Bore> out;
+    for (const auto& [lo, hi] : open) {
+        if (!out.empty() && lo <= out.back().hi + close) {
+            out.back().hi = std::max(out.back().hi, hi);
+        } else {
+            out.push_back(wall);
+            out.back().lo = lo;
+            out.back().hi = hi;
+        }
+    }
+    out.erase(std::remove_if(out.begin(), out.end(),
+                  [&](const Bore& b) { return b.hi - b.lo <= close; }), out.end());
+    // A groove so narrow that both lines run through its post.
+    if (out.empty()) return { wall };
+
+    // An end inside the wall is a floor, and so is the cone or dome a drill
+    // leaves beyond it: that begins at the wall and is deepest in the middle.
+    // Material behind a gap is as far away at the wall as in the middle.
+    auto beyond = [&](const std::vector<Crossing>& met, double end, bool below) {
+        double nearest = kInf;
+        for (const auto& c : met) {
+            const double d = below ? end - c.along : c.along - end;
+            if (c.up == below && d >= -close) nearest = std::min(nearest, d);
+        }
+        return nearest;
+    };
+    for (auto& b : out) {
+        auto floor = [&](double end, bool below) {
+            const double middle = beyond(across.middle, end, below);
+            return middle <= 5 * wall.radius + close &&
+                   beyond(across.side, end, below) <= 0.3 * middle + close;
+        };
+        b.floor_lo = b.lo > wall.lo + close || wall.floor_lo || floor(b.lo, true);
+        b.floor_hi = b.hi < wall.hi - close || wall.floor_hi || floor(b.hi, false);
+    }
+    return out;
 }
 
-// Walk parents from `extrude_idx` to the document root, accumulating
-// any rotate() calls in ancestor `<group transform>` strings on top of
-// the extrude's local direction. Returns a world-frame axis label.
-std::string resolve_world_axis(const Document& doc,
-                                std::uint32_t extrude_idx,
-                                ExpressionEvaluator& expr_ev) {
-    const auto& ext = std::get<ExtrudeAttrs>(doc.nodes[extrude_idx].attrs);
-    AxisVec v = parse_local_direction(ext.direction_expr);
+// Circle through points in a plane (Kasa's least-squares fit).
+bool fit_circle(const std::vector<std::array<double, 2>>& pts,
+                double& cx, double& cy, double& r) {
+    double mx = 0, my = 0;
+    for (const auto& p : pts) { mx += p[0]; my += p[1]; }
+    mx /= static_cast<double>(pts.size());
+    my /= static_cast<double>(pts.size());
+    double suu = 0, suv = 0, svv = 0, suuu = 0, svvv = 0, suvv = 0, svuu = 0;
+    for (const auto& p : pts) {
+        const double u = p[0] - mx, v = p[1] - my;
+        suu += u * u; suv += u * v; svv += v * v;
+        suuu += u * u * u; svvv += v * v * v;
+        suvv += u * v * v; svuu += v * u * u;
+    }
+    const double det = suu * svv - suv * suv;
+    if (std::fabs(det) < 1e-12 * (suu + svv) * (suu + svv) || det == 0) {
+        return false;
+    }
+    const double bu = (suuu + suvv) / 2, bv = (svvv + svuu) / 2;
+    const double uc = (bu * svv - bv * suv) / det;
+    const double vc = (bv * suu - bu * suv) / det;
+    cx = uc + mx;
+    cy = vc + my;
+    r = std::sqrt(uc * uc + vc * vc +
+                  (suu + svv) / static_cast<double>(pts.size()));
+    return true;
+}
 
-    // Walk parent chain inside-out (closest first) and apply each
-    // ancestor's transform in that order: the extrude's direction is
-    // expressed in its immediate parent's local frame, that parent's
-    // transform takes it into the grandparent's frame, and so on up
-    // to the world. Composing the OUTER transform first would give
-    // the wrong basis (we already verified this on the engine's
-    // pattern-unrolled head-bolt holes — outer-first put the four
-    // instances at ±x/±y, the correct inner-first answer is all +y).
-    std::uint32_t cur = doc.nodes[extrude_idx].parent;
-    while (cur != NO_NODE) {
-        const auto& n = doc.nodes[cur];
-        if (n.type == NodeType::Group) {
-            const auto& g = std::get<GroupAttrs>(n.attrs);
-            if (!g.transform.empty()) {
-                v = apply_transform_rotations(v, g.transform, expr_ev);
+// `tris` are the flats of one wall; `id` numbers the points of the mesh.
+std::optional<Bore> read_bore(const FlatMesh& mesh,
+                              const std::vector<std::uint32_t>& id,
+                              const std::vector<std::uint32_t>& tris) {
+    // The wall's normals are square to the axis, so the axis is the
+    // direction in which they have the least.
+    double m[3][3] = {};
+    double total_area = 0;
+    std::vector<Vec3> normals;      // as long as twice the area
+    for (const auto t : tris) {
+        const auto* i = &mesh.indices[3 * t];
+        const Vec3& p = mesh.vertices[i[0]];
+        const Vec3 n = (mesh.vertices[i[1]] - p).cross(mesh.vertices[i[2]] - p);
+        normals.push_back(n);
+        const double area = n.length() / 2;
+        if (area <= 0) continue;
+        total_area += area;
+        const double v[3] = { n.x, n.y, n.z };
+        for (int r = 0; r < 3; ++r)
+            for (int c = 0; c < 3; ++c) m[r][c] += v[r] * v[c] / area;
+    }
+    // Slivers left by the cut have no reliable normal.
+    auto is_sliver = [&](const Vec3& n) {
+        return n.length() < 2e-9 * total_area;
+    };
+    double evec[3][3], eval[3];
+    jacobi_3x3(m, evec, eval);
+    const auto k = std::min_element(eval, eval + 3) - eval;
+    Bore bore;
+    bore.axis = Vec3{ evec[0][k], evec[1][k], evec[2][k] }.normalized();
+    // One sign for the axis, whichever way the eigenvector came out.
+    const double big = std::fabs(bore.axis.x) >= std::fabs(bore.axis.y) &&
+                       std::fabs(bore.axis.x) >= std::fabs(bore.axis.z)
+        ? bore.axis.x
+        : (std::fabs(bore.axis.y) >= std::fabs(bore.axis.z) ? bore.axis.y
+                                                            : bore.axis.z);
+    if (big < 0) bore.axis = bore.axis * -1.0;
+
+    // The points where two flats meet are corners of the cutter, on the
+    // circle. Others lie on a flat, where something else cut the wall.
+    const auto [u, v] = square_to(bore.axis);
+    struct Point { Vec3 normal; double x, y, along; bool corner; };
+    std::map<std::uint32_t, Point> points;
+    for (std::size_t i = 0; i < tris.size(); ++i) {
+        if (is_sliver(normals[i])) continue;
+        const Vec3 n = normals[i].normalized();
+        if (std::fabs(n.dot(bore.axis)) > 1e-3) return std::nullopt;
+        for (int c = 0; c < 3; ++c) {
+            const auto index = mesh.indices[3 * tris[i] + c];
+            const Vec3& p = mesh.vertices[index];
+            const auto [at, fresh] = points.try_emplace(id[index],
+                Point{ n, p.dot(u), p.dot(v), p.dot(bore.axis), false });
+            if (!fresh && at->second.normal.dot(n) < 1 - 1e-8) {
+                at->second.corner = true;
             }
         }
-        cur = n.parent;
     }
-    return axis_label(v);
+    std::vector<std::array<double, 2>> corners;
+    for (const auto& [i, p] : points) {
+        if (p.corner) corners.push_back({ p.x, p.y });
+    }
+    double cx = 0, cy = 0;
+    if (corners.size() < 3 || !fit_circle(corners, cx, cy, bore.radius)) {
+        return std::nullopt;
+    }
+    bore.centre = u * cx + v * cy;
+
+    // The wall stands on the lines the cutter's corners drew: where round
+    // the axis each is, and how far along it the wall reaches.
+    struct Line { double angle, lo, hi; };
+    std::vector<Line> lines;
+    const double pi = std::acos(-1.0);
+    constexpr double kSameLine = 1e-6;
+    for (const auto& [i, p] : points) {
+        const double d = std::hypot(p.x - cx, p.y - cy);
+        // Half way along a side, a hexagon is this much nearer the axis.
+        if (d > bore.radius * (1 + 1e-6) || d < bore.radius * 0.86) {
+            return std::nullopt;
+        }
+        if (d < bore.radius * (1 - 1e-6)) continue;
+        double angle = std::atan2(p.y - cy, p.x - cx);
+        if (angle > pi - kSameLine) angle -= 2 * pi;
+        lines.push_back({ angle, p.along, p.along });
+    }
+    std::sort(lines.begin(), lines.end(),
+              [](const Line& l, const Line& r) { return l.angle < r.angle; });
+    std::size_t n = 0;
+    for (const auto& l : lines) {
+        if (n > 0 && l.angle - lines[n - 1].angle < kSameLine) {
+            lines[n - 1].lo = std::min(lines[n - 1].lo, l.lo);
+            lines[n - 1].hi = std::max(lines[n - 1].hi, l.hi);
+        } else {
+            lines[n++] = l;
+        }
+    }
+    if (n == 0) return std::nullopt;
+    lines.resize(n);
+    const double at = lines.front().angle;
+    bore.edge = (u * std::cos(at) + v * std::sin(at)) * bore.radius;
+    double widest = lines.front().angle + 2 * pi - lines.back().angle;
+    for (std::size_t i = 1; i < n; ++i) {
+        widest = std::max(widest, lines[i].angle - lines[i - 1].angle);
+    }
+    bore.notch = widest > pi - kSameLine;
+    // A mouth cut at a slant reaches further along some lines than others.
+    // The middle one is where the axis meets it.
+    auto middle = [&](double Line::* end) {
+        std::vector<double> ends;
+        for (const auto& l : lines) ends.push_back(l.*end);
+        std::sort(ends.begin(), ends.end());
+        return (ends[(n - 1) / 2] + ends[n / 2]) / 2;
+    };
+    bore.lo = middle(&Line::lo);
+    bore.hi = middle(&Line::hi);
+    return bore;
+}
+
+std::string axis_label(Vec3 a) {
+    if (std::fabs(a.x) > 1 - 1e-9) return "x";
+    if (std::fabs(a.y) > 1 - 1e-9) return "y";
+    if (std::fabs(a.z) > 1 - 1e-9) return "z";
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "%.3f %.3f %.3f", a.x, a.y, a.z);
+    return buf;
 }
 
 }  // namespace
 
-HoleReport flat_holes(const Document& doc) {
+HoleReport flat_holes(const Document& doc, const FlatEvalResult& result) {
     HoleReport out;
+    for (const auto& part : result.parts) {
+        const auto& mesh = part.mesh;
+        const auto ntri = static_cast<std::uint32_t>(mesh.triangle_count());
+        if (mesh.triangle_node.size() != ntri) continue;
+        const auto id = weld(mesh);
 
-    // Bind every numeric param into the evaluator. Two sources:
-    //   * Document::params         — frontmatter-level
-    //   * <param> Nodes in the body — per-part / per-def
-    // The bundler folds frontmatter into per-part scope, so post-
-    // bundling many params show up as Param nodes; pre-bundling some
-    // are still in Document::params. Walking both keeps us robust.
-    ExpressionEvaluator ev;
-    auto bind_if_numeric = [&](const std::string& name,
-                               const std::string& expr,
-                               SourceRange src) {
-        std::vector<ExpressionError> errs;
-        auto v = ev.evaluate_number(expr, src, errs);
-        if (v.has_value()) ev.set_param(name, *v);
-    };
-    for (const auto& p : doc.params) {
-        bind_if_numeric(p.name, p.value_expr, p.source);
+        // Join the flats of each circle cutter into walls. Seen from inside
+        // a hole its flats lean towards each other. The floor stands square
+        // to them, and where two holes run into each other the wall bends
+        // the other way: neither is part of the wall.
+        auto unit_normal = [&](std::uint32_t t) {
+            const auto* i = &mesh.indices[3 * t];
+            const Vec3& p = mesh.vertices[i[0]];
+            return (mesh.vertices[i[1]] - p)
+                .cross(mesh.vertices[i[2]] - p).normalized();
+        };
+        constexpr double kFlat = 1 - 1e-9;
+        Shells shells;
+        shells.parent.resize(ntri);
+        struct Side { std::uint32_t tri, opposite; };
+        std::map<std::pair<std::uint32_t, std::uint64_t>, Side> first;
+        std::vector<std::uint32_t> cut;
+        struct Floor { std::uint32_t wall, floor; };
+        std::vector<Floor> floors;
+        std::unordered_set<std::uint32_t> bent;     // beside a flat that leans
+        std::unordered_map<std::uint32_t, bool> cutter;
+        for (std::uint32_t t = 0; t < ntri; ++t) {
+            shells.parent[t] = t;
+            const auto node = mesh.triangle_node[t];
+            auto it = cutter.find(node);
+            if (it == cutter.end()) {
+                it = cutter.emplace(node, is_circle_extrude(doc, node)).first;
+            }
+            if (!it->second) continue;
+            cut.push_back(t);
+            for (int k = 0; k < 3; ++k) {
+                const auto a = mesh.indices[3 * t + k];
+                const auto key = edge_key(id[a], id[mesh.indices[3 * t + (k + 1) % 3]]);
+                const Side side{ t, mesh.indices[3 * t + (k + 2) % 3] };
+                const auto [slot, fresh] =
+                    first.emplace(std::pair{ node, key }, side);
+                if (fresh) continue;
+                const auto other = slot->second.tri;
+                const Vec3 n = unit_normal(other);
+                const double turn = n.dot(unit_normal(t));
+                const bool leans = n.dot(mesh.vertices[side.opposite] -
+                                         mesh.vertices[a]) > 0;
+                if (turn > kFlat) {
+                    shells.unite(other, t);
+                } else if (leans && turn > 0.1) {
+                    shells.unite(other, t);
+                    bent.insert(t);
+                } else if (leans && std::fabs(turn) < 1e-3) {
+                    floors.push_back({ other, t });
+                    floors.push_back({ t, other });
+                }
+            }
+        }
+        std::map<std::uint32_t, std::vector<std::uint32_t>> surfaces;
+        std::unordered_set<std::uint32_t> walls;
+        for (const auto t : bent) walls.insert(shells.find(t));
+        for (const auto t : cut) {
+            const auto root = shells.find(t);
+            if (walls.count(root)) surfaces[root].push_back(t);
+        }
+        std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> floors_of;
+        for (const auto& f : floors) floors_of[shells.find(f.wall)].push_back(f.floor);
+
+        // One hole for each wall: a cutter that crosses a cavity leaves
+        // two, each as deep as the material it went through.
+        std::vector<Bore> bores;
+        std::set<std::uint32_t> unread;
+        for (const auto& [root, tris] : surfaces) {
+            auto bore = read_bore(mesh, id, tris);
+            if (!bore) {
+                unread.insert(mesh.triangle_node[root]);
+                continue;
+            }
+            if (bore->notch) continue;
+            bore->node = mesh.triangle_node[root];
+            for (const auto t : floors_of[root]) {
+                (mesh.vertices[mesh.indices[3 * t]].dot(bore->axis) <
+                         (bore->lo + bore->hi) / 2
+                     ? bore->floor_lo : bore->floor_hi) = true;
+            }
+            bores.push_back(*bore);
+        }
+
+        out.unread += unread.size();
+
+        std::vector<Bore> found;
+        const auto across = crossings(mesh, bores);
+        for (std::size_t i = 0; i < bores.size(); ++i) {
+            for (const auto& b : open_stretches(bores[i], across[i])) found.push_back(b);
+        }
+
+        const auto first_entry = out.entries.size();
+        for (const auto& b : found) {
+            HoleEntry e;
+            e.node_id   = b.node;
+            e.part_name = part.name;
+            e.diameter  = 2 * b.radius;
+            e.depth     = b.hi - b.lo;
+            e.through   = !b.floor_lo && !b.floor_hi;
+            e.closed    = b.floor_lo && b.floor_hi;
+            e.axis      = axis_label(b.axis);
+            // The mouth: the open end, the upper one if both are open.
+            const double mouth = (b.floor_hi && !b.floor_lo) ? b.lo : b.hi;
+            const Vec3 at = b.centre + b.axis * mouth;
+            // Without the rounding errors, which would decide the order below.
+            auto clean = [](double v) { return std::round(v * 1e9) / 1e9 + 0.0; };
+            e.at = { clean(at.x), clean(at.y), clean(at.z) };
+            out.entries.push_back(std::move(e));
+        }
+        std::sort(out.entries.begin() + static_cast<std::ptrdiff_t>(first_entry),
+                  out.entries.end(),
+                  [](const HoleEntry& l, const HoleEntry& r) {
+                      return l.at < r.at;
+                  });
     }
-    for (const auto& n : doc.nodes) {
-        if (n.dead || n.type != NodeType::Param) continue;
-        const auto& pa = std::get<ParamAttrs>(n.attrs);
-        bind_if_numeric(pa.name, pa.value_expr, n.source);
+    return out;
+}
+
+// ─── Cross-section ───────────────────────────────────────────────────
+namespace {
+
+// An outline without the points on its straight sides, where the plane
+// crossed the edges between the triangles of a flat face.
+std::vector<std::array<double, 2>> corners(const manifold::SimplePolygon& loop) {
+    std::vector<std::array<double, 2>> out;
+    if (loop.empty()) return out;
+    // The point furthest out is a corner.
+    const auto first = std::max_element(loop.begin(), loop.end(),
+        [](const auto& l, const auto& r) {
+            return std::pair(l.x, l.y) < std::pair(r.x, r.y);
+        }) - loop.begin();
+    auto last = loop[static_cast<std::size_t>(first)];
+    out.push_back({ last.x, last.y });
+    for (std::size_t i = 1; i < loop.size(); ++i) {
+        const auto at   = static_cast<std::size_t>(first) + i;
+        const auto& p   = loop[at % loop.size()];
+        const auto& q   = loop[(at + 1) % loop.size()];
+        const double ax = p.x - last.x, ay = p.y - last.y;
+        const double bx = q.x - p.x, by = q.y - p.y;
+        if (std::fabs(ax * by - ay * bx) <=
+            1e-6 * std::hypot(ax, ay) * std::hypot(bx, by)) continue;
+        out.push_back({ p.x, p.y });
+        last = p;
     }
+    return out;
+}
 
-    auto any_ancestor_dead = [&](std::uint32_t idx) {
-        std::uint32_t cur = doc.nodes[idx].parent;
-        while (cur != NO_NODE) {
-            if (doc.nodes[cur].dead) return true;
-            cur = doc.nodes[cur].parent;
+}  // namespace
+
+SectionResult flat_section(const FlatMesh& mesh, std::string_view plane,
+                           double at) {
+    SectionResult out;
+    // Rotate the part so that the two axes drawn become x and y; Manifold
+    // slices at a height in z.
+    manifold::mat3x4 turn;
+    double height = at;
+    if (plane == "xy") {
+        turn = manifold::mat3x4({ 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 }, { 0, 0, 0 });
+    } else if (plane == "xz") {
+        turn = manifold::mat3x4({ 1, 0, 0 }, { 0, 0, -1 }, { 0, 1, 0 }, { 0, 0, 0 });
+        height = -at;
+    } else if (plane == "yz") {
+        turn = manifold::mat3x4({ 0, 0, 1 }, { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 0 });
+    } else {
+        out.error = "plane must be xy, xz or yz";
+        return out;
+    }
+    if (mesh.indices.empty()) return out;
+    try {
+        const auto solid = detail::to_manifold(mesh);
+        if (solid.Status() != manifold::Manifold::Error::NoError) {
+            out.error = "the part is not a closed solid";
+            return out;
         }
-        return false;
-    };
-
-    for (std::uint32_t i = 0; i < doc.nodes.size(); ++i) {
-        const auto& n = doc.nodes[i];
-        if (n.dead || n.type != NodeType::Circle) continue;
-        // Skip circles inside a retired subtree (e.g. the original
-        // pattern's template that the unroller replaced with copies).
-        if (any_ancestor_dead(i)) continue;
-
-        // Must descend from an <extrude> AND a <difference> ancestor.
-        const auto extrude_idx = nearest_ancestor_of(doc, i, { NodeType::Extrude });
-        if (extrude_idx == NO_NODE) continue;
-        const auto diff_idx = nearest_ancestor_of(doc, i, { NodeType::Difference });
-        if (diff_idx == NO_NODE) continue;
-
-        // The <extrude> must itself sit somewhere under the <difference>.
-        // (Equivalently: the <difference> is an ancestor of the <extrude>.)
-        bool ext_under_diff = false;
-        std::uint32_t cur = doc.nodes[extrude_idx].parent;
-        while (cur != NO_NODE) {
-            if (cur == diff_idx) { ext_under_diff = true; break; }
-            cur = doc.nodes[cur].parent;
+        for (const auto& loop : solid.Transform(turn).Slice(height)) {
+            SectionOutline o;
+            o.min = {  kInf,  kInf };
+            o.max = { -kInf, -kInf };
+            for (std::size_t i = 0; i < loop.size(); ++i) {
+                const auto& p = loop[i];
+                const auto& q = loop[(i + 1) % loop.size()];
+                o.area += (p.x * q.y - q.x * p.y) / 2;
+                o.min = { std::min(o.min[0], p.x), std::min(o.min[1], p.y) };
+                o.max = { std::max(o.max[0], p.x), std::max(o.max[1], p.y) };
+            }
+            o.points = corners(loop);
+            out.outlines.push_back(std::move(o));
         }
-        if (!ext_under_diff) continue;
-
-        const auto role = classify_diff_role(doc, i, diff_idx);
-        if (role.empty()) continue;
-
-        HoleEntry e;
-        e.node_id   = i;
-        e.role      = role;
-        e.part_name = find_owner_label(doc, i);
-
-        const auto& circle = std::get<CircleAttrs>(n.attrs);
-        const auto& extrude = std::get<ExtrudeAttrs>(doc.nodes[extrude_idx].attrs);
-        std::vector<ExpressionError> errs;
-
-        if (auto r = ev.evaluate_number(circle.r_expr, n.source, errs)) {
-            e.diameter_mm = *r * 2;
-        } else {
-            e.error_hint = "could not resolve r=" + circle.r_expr;
-        }
-        if (auto h = ev.evaluate_number(extrude.height_expr,
-                                          doc.nodes[extrude_idx].source, errs)) {
-            e.depth_mm = *h;
-        } else if (e.error_hint.empty()) {
-            e.error_hint = "could not resolve height=" + extrude.height_expr;
-        }
-        e.axis = resolve_world_axis(doc, extrude_idx, ev);
-
-        out.entries.push_back(std::move(e));
+    } catch (const std::exception& e) {
+        out.error = e.what();
     }
     return out;
 }
@@ -1310,7 +1771,6 @@ double ray_triangle_distance(double rx, double ry, double rz,
                               double v0x, double v0y, double v0z,
                               double v1x, double v1y, double v1z,
                               double v2x, double v2y, double v2z) {
-    constexpr double kEps = 1e-9;
     const double e1x = v1x - v0x, e1y = v1y - v0y, e1z = v1z - v0z;
     const double e2x = v2x - v0x, e2y = v2y - v0y, e2z = v2z - v0z;
     // h = d × e2
@@ -1318,16 +1778,22 @@ double ray_triangle_distance(double rx, double ry, double rz,
     const double hy = dz * e2x - dx * e2z;
     const double hz = dx * e2y - dy * e2x;
     const double a  = e1x * hx + e1y * hy + e1z * hz;
-    if (std::fabs(a) < kEps) return -1;
+    // Edge-on, whatever the size of the triangle.
+    if (a * a < 1e-18 * (e1x * e1x + e1y * e1y + e1z * e1z) *
+                        (e2x * e2x + e2y * e2y + e2z * e2z)) {
+        return -1;
+    }
     const double f = 1.0 / a;
     const double sx = rx - v0x, sy = ry - v0y, sz = rz - v0z;
+    // The slack lets a ray through the seam of two triangles hit one.
+    constexpr double kSlack = 1e-9;
     const double u = f * (sx * hx + sy * hy + sz * hz);
-    if (u < 0 || u > 1) return -1;
+    if (u < -kSlack || u > 1 + kSlack) return -1;
     const double qx = sy * e1z - sz * e1y;
     const double qy = sz * e1x - sx * e1z;
     const double qz = sx * e1y - sy * e1x;
     const double v = f * (dx * qx + dy * qy + dz * qz);
-    if (v < 0 || u + v > 1) return -1;
+    if (v < -kSlack || u + v > 1 + kSlack) return -1;
     const double t = f * (e2x * qx + e2y * qy + e2z * qz);
     return t;   // negative iff hit is behind the ray origin
 }
@@ -1337,298 +1803,72 @@ double ray_triangle_distance(double rx, double ry, double rz,
 WallThicknessReport flat_wall_thickness(const FlatMesh& mesh,
                                           const WallThicknessOptions& opts) {
     WallThicknessReport out;
-    if (mesh.vertices.empty() || mesh.indices.empty()) return out;
+    const auto tris = triangles_of(mesh);
+    if (tris.empty()) return out;
 
-    // Per-vertex normals — average of incident triangle normals.
-    // Cheap to recompute here; the FlatMesh's stored normals are
-    // sometimes flipped or smoothed differently for rendering.
-    const std::size_t nv = mesh.vertices.size();
-    std::vector<std::array<double, 3>> normals(nv, { 0, 0, 0 });
-    const std::size_t ntri = mesh.indices.size() / 3;
-    for (std::size_t t = 0; t < ntri; ++t) {
-        const auto i0 = mesh.indices[t * 3 + 0];
-        const auto i1 = mesh.indices[t * 3 + 1];
-        const auto i2 = mesh.indices[t * 3 + 2];
-        if (i0 >= nv || i1 >= nv || i2 >= nv) continue;
-        const auto& v0 = mesh.vertices[i0];
-        const auto& v1 = mesh.vertices[i1];
-        const auto& v2 = mesh.vertices[i2];
-        const double e1x = v1.x - v0.x, e1y = v1.y - v0.y, e1z = v1.z - v0.z;
-        const double e2x = v2.x - v0.x, e2y = v2.y - v0.y, e2z = v2.z - v0.z;
-        const double nx = e1y * e2z - e1z * e2y;
-        const double ny = e1z * e2x - e1x * e2z;
-        const double nz = e1x * e2y - e1y * e2x;
-        for (auto i : { i0, i1, i2 }) {
-            normals[i][0] += nx;
-            normals[i][1] += ny;
-            normals[i][2] += nz;
-        }
-    }
-    for (auto& n : normals) {
-        const double L = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
-        if (L > 1e-12) { n[0] /= L; n[1] /= L; n[2] /= L; }
-    }
+    // Rays start at the middle of each triangle and just inside each of
+    // its corners, and run into the solid square to the triangle. A flat
+    // wall has vertices only at its corners, where a normal averaged over
+    // the faces that meet there would point along the wall, not through it.
+    constexpr int kPerTriangle = 4;
+    constexpr double kInset = 0.02;
+    const std::size_t rays = tris.size() * kPerTriangle;
+    const std::size_t step = opts.max_samples == 0
+        ? 1 : (rays + opts.max_samples - 1) / opts.max_samples;
 
-    std::vector<double> hits;
-    hits.reserve(nv);
-    // Per-hit sample data (vertex idx + thickness) — kept in the
-    // same order as `hits`. Used to build the hotspots list at the
-    // end. Skipped entirely when hotspot_count == 0 to avoid the
-    // memory cost on the common case.
-    std::vector<std::pair<std::uint32_t, double>> hit_idx;
-    if (opts.hotspot_count > 0) hit_idx.reserve(nv);
-    const std::uint32_t cap =
-        (opts.max_samples == 0)
-            ? static_cast<std::uint32_t>(nv)
-            : std::min<std::uint32_t>(opts.max_samples,
-                                      static_cast<std::uint32_t>(nv));
-
-    // When sub-sampling, build a deterministic spatial-order index
-    // first. Striding raw Manifold-merged indices gives a representative
-    // sample only by luck — adjacent indices often correspond to nearby
-    // vertices in the same face. Lex-sort by (x,y,z) so the stride
-    // covers the full spatial extent regardless of Manifold's internal
-    // vertex ordering, and so the same input mesh produces the same
-    // sub-sample across Manifold versions.
-    std::vector<std::uint32_t> spatial_order;
-    if (opts.max_samples != 0 && nv > opts.max_samples) {
-        spatial_order.resize(nv);
-        for (std::uint32_t k = 0; k < nv; ++k) spatial_order[k] = k;
-        // std::tie comparator — exact-float inequality on NaN
-        // coordinates would violate strict weak ordering and trigger
-        // UB inside std::sort. The tied tuples handle NaN by simply
-        // being not-less-than each other (the std::sort still
-        // terminates).
-        std::sort(spatial_order.begin(), spatial_order.end(),
-                  [&](std::uint32_t a, std::uint32_t b) {
-                      const auto& va = mesh.vertices[a];
-                      const auto& vb = mesh.vertices[b];
-                      return std::tie(va.x, va.y, va.z) <
-                             std::tie(vb.x, vb.y, vb.z);
-                  });
-    }
-    for (std::uint32_t vi = 0; vi < cap; ++vi) {
-        const std::size_t idx = (opts.max_samples == 0 || nv <= opts.max_samples)
-            ? vi
-            : spatial_order[(static_cast<std::size_t>(vi) * nv) / cap];
-        const auto& v = mesh.vertices[idx];
-        const auto& n = normals[idx];
-        const double L = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
-        if (L < 1e-9) continue;
+    std::vector<WallThicknessSample> hits;
+    for (std::size_t r = 0; r < rays; r += step) {
+        const std::size_t t = r / kPerTriangle;
+        const auto& tri = tris[t];
+        const Vec3 normal = (tri.p[1] - tri.p[0]).cross(tri.p[2] - tri.p[0]);
+        const double twice_area = normal.length();
+        if (twice_area <= 0) continue;
+        const Vec3 d = normal * (-1 / twice_area);
+        const Vec3 centre = (tri.p[0] + tri.p[1] + tri.p[2]) / 3;
+        const int k = static_cast<int>(r % kPerTriangle);
+        const Vec3 from = k == 3
+            ? centre : tri.p[k] + (centre - tri.p[k]) * kInset;
         ++out.samples;
 
-        // Ray origin a hair inside (so the originating triangles
-        // don't return t≈0 hits) along the negated normal.
-        const double dx = -n[0], dy = -n[1], dz = -n[2];
-        const double bias = opts.min_thickness_mm * 0.5;
-        const double rx = v.x + dx * bias;
-        const double ry = v.y + dy * bias;
-        const double rz = v.z + dz * bias;
-
-        double best = std::numeric_limits<double>::infinity();
-        for (std::size_t t = 0; t < ntri; ++t) {
-            const auto i0 = mesh.indices[t * 3 + 0];
-            const auto i1 = mesh.indices[t * 3 + 1];
-            const auto i2 = mesh.indices[t * 3 + 2];
-            if (i0 >= nv || i1 >= nv || i2 >= nv) continue;
-            // Skip triangles incident to the originating vertex —
-            // those naturally return t≈0 (the source surface).
-            if (i0 == idx || i1 == idx || i2 == idx) continue;
-            const auto& v0 = mesh.vertices[i0];
-            const auto& v1 = mesh.vertices[i1];
-            const auto& v2 = mesh.vertices[i2];
+        double best = kInf;
+        for (std::size_t o = 0; o < tris.size(); ++o) {
+            if (o == t) continue;
+            const auto& q = tris[o].p;
             const double dist = ray_triangle_distance(
-                rx, ry, rz, dx, dy, dz,
-                v0.x, v0.y, v0.z,
-                v1.x, v1.y, v1.z,
-                v2.x, v2.y, v2.z);
-            // `>=` so a wall whose true thickness equals the user's
-            // `min_thickness_mm` floor still gets reported — the
-            // intent is "warn me when walls are AT OR BELOW the
-            // threshold", not "above".
+                from.x, from.y, from.z, d.x, d.y, d.z,
+                q[0].x, q[0].y, q[0].z, q[1].x, q[1].y, q[1].z,
+                q[2].x, q[2].y, q[2].z);
             if (dist >= opts.min_thickness_mm && dist < best) best = dist;
         }
-        if (best < std::numeric_limits<double>::infinity()) {
-            hits.push_back(best + bias);   // include the bias we shifted
-            if (opts.hotspot_count > 0) {
-                hit_idx.emplace_back(
-                    static_cast<std::uint32_t>(idx), best + bias);
-            }
-            ++out.samples_with_hit;
-        } else {
+        if (best == kInf) {
             ++out.samples_with_no_hit;
+            continue;
         }
+        ++out.samples_with_hit;
+        hits.push_back({ { from.x, from.y, from.z }, best,
+                         t < mesh.triangle_node.size() ? mesh.triangle_node[t]
+                                                       : NO_NODE });
     }
 
     if (hits.empty()) return out;
-    std::sort(hits.begin(), hits.end());
+    std::stable_sort(hits.begin(), hits.end(),
+                     [](const auto& l, const auto& r) {
+                         return l.thickness_mm < r.thickness_mm;
+                     });
     auto pct = [&](double p) {
-        const std::size_t i = static_cast<std::size_t>(
-            std::clamp(p * (hits.size() - 1), 0.0,
-                       static_cast<double>(hits.size() - 1)));
-        return hits[i];
+        return hits[static_cast<std::size_t>(
+                        p * static_cast<double>(hits.size() - 1))]
+            .thickness_mm;
     };
-    out.min_mm   = hits.front();
-    out.p1_mm    = pct(0.01);
-    out.p10_mm   = pct(0.10);
+    out.min_mm    = hits.front().thickness_mm;
+    out.p1_mm     = pct(0.01);
+    out.p10_mm    = pct(0.10);
     out.median_mm = pct(0.50);
-    out.max_mm   = hits.back();
-    double sum = 0;
-    for (double d : hits) sum += d;
-    out.mean_mm = sum / static_cast<double>(hits.size());
-
-    if (opts.hotspot_count > 0 && !hit_idx.empty()) {
-        // Per-vertex node attribution: scan triangles, accumulate
-        // each vertex's preferred triangle_node (first one wins —
-        // boundary vertices between elements are rare).
-        std::vector<std::uint32_t> vert_node(nv, NO_NODE);
-        for (std::size_t t = 0; t < ntri; ++t) {
-            const std::uint32_t nid =
-                (t < mesh.triangle_node.size()) ? mesh.triangle_node[t] : NO_NODE;
-            for (int k = 0; k < 3; ++k) {
-                const auto vi = mesh.indices[t * 3 + k];
-                if (vi < nv && vert_node[vi] == NO_NODE) vert_node[vi] = nid;
-            }
-        }
-        std::sort(hit_idx.begin(), hit_idx.end(),
-            [](const auto& l, const auto& r){ return l.second < r.second; });
-        const std::size_t want = std::min<std::size_t>(
-            opts.hotspot_count, hit_idx.size());
-        out.hotspots.reserve(want);
-        for (std::size_t i = 0; i < want; ++i) {
-            const auto vi = hit_idx[i].first;
-            const auto& v = mesh.vertices[vi];
-            WallThicknessSample s;
-            s.xyz = {v.x, v.y, v.z};
-            s.thickness_mm = hit_idx[i].second;
-            s.node_id = vi < vert_node.size() ? vert_node[vi] : NO_NODE;
-            out.hotspots.push_back(s);
-        }
-    }
-    return out;
-}
-
-TopologyAdjacency flat_topology_adjacency(const FlatMesh& mesh) {
-    TopologyAdjacency out;
-    if (mesh.indices.empty()) return out;
-
-    // ── Edge classification ────────────────────────────────────────
-    // Key edges by sorted (lo, hi) so opposite half-edge pairs hash
-    // to the same slot. Count triangles incident to each edge.
-    auto edge_key = [](std::uint32_t a, std::uint32_t b) {
-        return (a < b) ? (std::uint64_t(a) << 32 | b)
-                       : (std::uint64_t(b) << 32 | a);
-    };
-    std::unordered_map<std::uint64_t, std::uint32_t> edge_count;
-    edge_count.reserve(mesh.indices.size());
-    double min_len = std::numeric_limits<double>::infinity();
-    double max_len = 0;
-    const std::size_t tris = mesh.triangle_count();
-    for (std::size_t t = 0; t < tris; ++t) {
-        for (int k = 0; k < 3; ++k) {
-            const std::uint32_t a = mesh.indices[3 * t + k];
-            const std::uint32_t b = mesh.indices[3 * t + (k + 1) % 3];
-            ++edge_count[edge_key(a, b)];
-            const auto& va = mesh.vertices[a];
-            const auto& vb = mesh.vertices[b];
-            const double dx = vb.x - va.x, dy = vb.y - va.y, dz = vb.z - va.z;
-            const double L = std::sqrt(dx*dx + dy*dy + dz*dz);
-            if (L < min_len) min_len = L;
-            if (L > max_len) max_len = L;
-        }
-    }
-    std::uint64_t boundary = 0, non_manifold = 0, manifold = 0;
-    for (const auto& [k, n] : edge_count) {
-        if      (n == 1) ++boundary;
-        else if (n == 2) ++manifold;
-        else             ++non_manifold;
-    }
-    out.boundary_edges     = boundary;
-    out.non_manifold_edges = non_manifold;
-    out.min_edge_len_mm    = (min_len == std::numeric_limits<double>::infinity())
-                              ? 0 : min_len;
-    out.max_edge_len_mm    = max_len;
-    out.watertight         = (boundary == 0 && non_manifold == 0);
-    out.manifold           = (non_manifold == 0);
-
-    // ── Shell count via union-find on triangles ────────────────────
-    // Two triangles in the same shell iff they share an edge.
-    std::vector<std::uint32_t> parent(tris);
-    for (std::uint32_t i = 0; i < tris; ++i) parent[i] = i;
-    auto find = [&](std::uint32_t x) {
-        while (parent[x] != x) { parent[x] = parent[parent[x]]; x = parent[x]; }
-        return x;
-    };
-    auto unite = [&](std::uint32_t a, std::uint32_t b) {
-        const auto ra = find(a), rb = find(b);
-        if (ra != rb) parent[ra] = rb;
-    };
-    // Build edge → triangle list, then unite all triangles sharing an edge.
-    std::unordered_map<std::uint64_t, std::vector<std::uint32_t>> edge_tris;
-    edge_tris.reserve(mesh.indices.size());
-    for (std::size_t t = 0; t < tris; ++t) {
-        for (int k = 0; k < 3; ++k) {
-            const std::uint32_t a = mesh.indices[3 * t + k];
-            const std::uint32_t b = mesh.indices[3 * t + (k + 1) % 3];
-            edge_tris[edge_key(a, b)].push_back(static_cast<std::uint32_t>(t));
-        }
-    }
-    // Iterate edges in a stable key order so union-find produces
-    // platform-independent root assignments (the unite() calls
-    // collapse trees in iteration order, which affects which
-    // representative each shell ends up with).
-    {
-        std::vector<std::uint64_t> sorted_edges;
-        sorted_edges.reserve(edge_tris.size());
-        for (const auto& kv : edge_tris) sorted_edges.push_back(kv.first);
-        std::sort(sorted_edges.begin(), sorted_edges.end());
-        for (const auto& k : sorted_edges) {
-            const auto& ts = edge_tris[k];
-            for (std::size_t i = 1; i < ts.size(); ++i) unite(ts[0], ts[i]);
-        }
-    }
-    std::unordered_set<std::uint32_t> roots;
-    for (std::uint32_t i = 0; i < tris; ++i) roots.insert(find(i));
-    out.shell_count = static_cast<std::uint32_t>(roots.size());
-
-    // ── Genus estimate (largest shell only, closed manifold) ──────
-    // χ = V - E + F. For a closed orientable surface χ = 2 - 2g.
-    if (out.watertight && out.manifold && out.shell_count > 0) {
-        // Pick the largest shell. Break size ties by smallest root id
-        // so the choice is platform-independent when two shells have
-        // the same triangle count.
-        std::unordered_map<std::uint32_t, std::uint32_t> shell_size;
-        for (std::uint32_t i = 0; i < tris; ++i) ++shell_size[find(i)];
-        std::uint32_t big_root = std::numeric_limits<std::uint32_t>::max();
-        std::uint32_t big_n = 0;
-        for (const auto& [r, n] : shell_size) {
-            if (n > big_n || (n == big_n && r < big_root)) {
-                big_n = n; big_root = r;
-            }
-        }
-        std::unordered_set<std::uint32_t> big_verts;
-        std::unordered_set<std::uint64_t> big_edges;
-        std::uint32_t F = 0;
-        for (std::uint32_t t = 0; t < tris; ++t) {
-            if (find(t) != big_root) continue;
-            ++F;
-            for (int k = 0; k < 3; ++k) {
-                const std::uint32_t a = mesh.indices[3 * t + k];
-                const std::uint32_t b = mesh.indices[3 * t + (k + 1) % 3];
-                big_verts.insert(a); big_verts.insert(b);
-                big_edges.insert(edge_key(a, b));
-            }
-        }
-        const int chi = static_cast<int>(big_verts.size())
-                      - static_cast<int>(big_edges.size())
-                      + static_cast<int>(F);
-        if ((2 - chi) % 2 == 0)
-            out.genus_estimate = (2 - chi) / 2;
-        else
-            out.genus_estimate = -1;
-    } else {
-        out.genus_estimate = -1;
-    }
+    out.max_mm    = hits.back().thickness_mm;
+    for (const auto& h : hits) out.mean_mm += h.thickness_mm;
+    out.mean_mm /= static_cast<double>(hits.size());
+    hits.resize(std::min<std::size_t>(hits.size(), opts.hotspot_count));
+    out.hotspots = std::move(hits);
     return out;
 }
 

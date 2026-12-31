@@ -1,186 +1,104 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 miosal@cadml.org
 
-#include <cadml/compile/bundler.hpp>
 #include <cadml/engine/flat_analysis.hpp>
-#include <cadml/engine/flat_evaluator.hpp>
-#include <cadml/types.hpp>     // parse_double_strict
 
-#include "cli_panic.hpp"
+#include "cli_common.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
-#include <filesystem>
-#include <iostream>
-#include <string>
-#include <string_view>
 
-namespace fs = std::filesystem;
+namespace cli = cadml::cli;
 
 namespace {
 
-struct EvalWithUnits {
-    cadml::engine::FlatEvalResult result;
-    std::string                   units;        // doc-declared units, "" on failure
-};
+const char* const kUsage =
+    "cadmldiff - compare the parts of two designs\n"
+    "\n"
+    "Usage: cadmldiff <a.cadml> <b.cadml> [options]\n"
+    "\n"
+    "Parts are matched by name. `differs` is the volume that is in one of\n"
+    "the two and not in the other, so a part is equal only if it is the\n"
+    "same solid in the same place. --param applies to <b.cadml> only, so\n"
+    "naming one file twice shows what a param changes. Exits 1 when the\n"
+    "designs differ.\n"
+    "\n"
+    "  --rel-tol FRACTION  Differing volume to accept, as a fraction of the\n"
+    "                      part's volume (default 1e-6)\n"
+    "  --abs-tol VOLUME    or absolute, in units of <a.cadml> cubed\n"
+    "                      (default 0)\n";
 
-EvalWithUnits evaluate(const fs::path& path) {
-    EvalWithUnits out;
-    auto cr = cadml::compile::compile_file(path);
-    if (!cr.ok()) {
-        out.result.errors.push_back({
-            "compile failed for " + path.string() +
-            (cr.errors.empty() ? "" : " (" + cr.errors[0].message + ")"),
-            cadml::SourceRange{}
-        });
-        return out;
+int tool(cli::Args& args) {
+    std::filesystem::path path_a, path_b;
+    double rel_tol = 1e-6, abs_tol = 0;
+    cadml::compile::CompileOptions opts;
+    while (args.next()) {
+        if (args.is("--rel-tol"))           rel_tol = args.number();
+        else if (args.is("--abs-tol"))      abs_tol = args.number();
+        else if (args.shared_option(opts))  {}
+        else args.positional(path_a.empty() ? path_a : path_b);
     }
-    out.units = cr.document.meta.units.empty()
-        ? std::string{ "mm" }
-        : cr.document.meta.units;
-    out.result = cadml::engine::evaluate_flat(cr.document);
-    return out;
-}
+    if (path_b.empty()) throw cli::UsageError{ "two input files are needed" };
 
-}  // namespace
+    cli::Design a, b;
+    if (!cli::load(path_a, {}, a) || !cli::load(path_b, opts, b)) {
+        return cli::kExitDesign;
+    }
 
-int main(int argc, char** argv) {
-    ::cadml::cli::install_panic_handler();
-    fs::path a, b;
-    double rel_tol = 0.01;   // 1 %
-    double abs_tol = 0.01;   // 0.01 of doc cubed-units (0.01 mm³ if units mm)
-    double com_tol = 0.001;  // 0.001 of doc linear units (1 µm if units mm)
-
-    for (int i = 1; i < argc; ++i) {
-        std::string_view arg = argv[i];
-        if (arg == "-h" || arg == "--help") {
-            std::cout <<
-                "cadmldiff - file-to-file regression diff\n"
-                "Usage: cadmldiff <a.cadml> <b.cadml>\n"
-                "Options:\n"
-                "  --rel-tol PCT      mark equal if relative volume change\n"
-                "                       <= PCT (default 0.01 = 1%)\n"
-                "  --abs-tol VAL      AND absolute volume change <= VAL\n"
-                "                       (default 0.01; VAL is in the DOC'S\n"
-                "                       declared cubed units — mm^3 if\n"
-                "                       `units mm`, in^3 if `units in`, etc.)\n"
-                "  --com-tol VAL      AND centre-of-mass shift <= VAL\n"
-                "                       (default 0.001; VAL is in the DOC'S\n"
-                "                       declared linear units)\n"
-                "                     A part is `equal` only when ALL three\n"
-                "                     are within tolerance; otherwise CHANGED.\n"
-                "                     Both inputs MUST declare the same units\n"
-                "                     or the comparison emits a warning.\n";
-            return 0;
+    // Everything is compared and printed in A's units.
+    const std::string& u = a.units;
+    if (a.units != b.units) {
+        const double scale = *cadml::units_to_mm_scale(b.units) /
+                             *cadml::units_to_mm_scale(a.units);
+        for (auto& p : b.eval.parts) {
+            for (auto& v : p.mesh.vertices) v = v * scale;
         }
-        auto take_double = [&](const char* flag, double& dst) -> int {
-            if (i + 1 >= argc) {
-                std::cerr << "error: " << flag << " requires arg\n";
-                return 2;
-            }
-            auto v = cadml::parse_double_strict(argv[++i]);
-            if (!v) {
-                std::cerr << "error: " << flag << " value is not a number\n";
-                return 2;
-            }
-            dst = *v;
-            return 0;
-        };
-        if (arg == "--rel-tol") { if (int r = take_double("--rel-tol", rel_tol)) return r; continue; }
-        if (arg == "--abs-tol") { if (int r = take_double("--abs-tol", abs_tol)) return r; continue; }
-        if (arg == "--com-tol") { if (int r = take_double("--com-tol", com_tol)) return r; continue; }
-        if (!arg.empty() && arg[0] == '-') {
-            std::cerr << "error: unknown option `" << arg << "`\n"; return 2;
-        }
-        if (a.empty())      { a = std::string(arg); continue; }
-        else if (b.empty()) { b = std::string(arg); continue; }
-        std::cerr << "error: unexpected positional `" << arg << "`\n"; return 2;
     }
+    const std::string u3 = u + "3";
 
-    if (a.empty() || b.empty()) {
-        std::cerr << "Usage: cadmldiff <a.cadml> <b.cadml>\n"; return 2;
-    }
+    auto delta = [&](double v) { return (v < 0 ? "" : "+") + a.volume(v); };
 
-    auto wa = evaluate(a);
-    for (const auto& e : wa.result.errors)
-        std::fprintf(stderr, "[A] error: %s\n", e.message.c_str());
-    if (!wa.result.ok()) return 1;
-    auto wb = evaluate(b);
-    for (const auto& e : wb.result.errors)
-        std::fprintf(stderr, "[B] error: %s\n", e.message.c_str());
-    if (!wb.result.ok()) return 1;
-
-    auto& er_a = wa.result;
-    auto& er_b = wb.result;
-
-    // Both inputs declare their own units. Use A's units for labels;
-    // warn loudly if B differs — comparing values from different units
-    // is meaningless without conversion, and the engine returns
-    // doc-unit coordinates unscaled.
-    const std::string& u = wa.units;
-    if (wa.units != wb.units) {
-        std::fprintf(stderr,
-            "warning: A declares `units %s`, B declares `units %s` — "
-            "volume figures are not directly comparable\n",
-            wa.units.c_str(), wb.units.c_str());
-    }
-    const std::string u3      = u + "3";
-    const std::string vol_a_h = "vol_a (" + u3 + ")";
-    const std::string vol_b_h = "vol_b (" + u3 + ")";
-
-    auto rep = cadml::engine::flat_diff(er_a, er_b);
+    const auto rep = cadml::engine::flat_diff(a.eval, b.eval);
 
     int added = 0, removed = 0, changed = 0, equal = 0;
-    std::printf("%-30s  %-8s  %12s  %12s  %12s  %s\n",
-                "part", "status", vol_a_h.c_str(), vol_b_h.c_str(),
-                "delta",  "centre");
+    std::printf("%-30s  %-10s  %12s  %12s  %12s  %12s\n", "part", "status",
+                ("vol_a (" + u3 + ")").c_str(), ("vol_b (" + u3 + ")").c_str(),
+                "delta", "differs");
     for (const auto& e : rep.entries) {
-        std::string status;
+        const char* status = "CHANGED";
+        std::string differs = "-";
         if (e.in_a && !e.in_b)      { status = "REMOVED"; ++removed; }
         else if (!e.in_a && e.in_b) { status = "ADDED";   ++added; }
+        else if (!e.comparable)     { status = "NOT SOLID"; ++changed; }
         else {
-            const double dv = e.volume_b - e.volume_a;
-            const double rel = (std::fabs(e.volume_a) > 1e-12)
-                ? std::fabs(dv) / std::fabs(e.volume_a) : 0;
-            // Volume residue floor: the signed-tetrahedra integral isn't
-            // bit-translation-invariant in FP, so a part with the same
-            // mesh placed at a different position can show a sub-1e-9 mm³
-            // dv even when nothing in the body changed. Floor abs_tol at
-            // a few epsilon to avoid spurious CHANGED rows when the user
-            // passes --abs-tol 0.
-            const double abs_floor = std::max(abs_tol,
-                1e-9 * std::max(std::fabs(e.volume_a),
-                                std::fabs(e.volume_b)));
-            const bool vol_equal =
-                std::fabs(dv) <= abs_floor || rel <= rel_tol;
-            const bool com_equal = e.center_shift_mm <= com_tol;
-            if (vol_equal && com_equal) {
-                status = "equal"; ++equal;
-            } else {
-                status = "CHANGED"; ++changed;
-            }
+            differs = a.volume(e.differing_volume);
+            const double tol = std::max(
+                abs_tol, rel_tol * std::max(std::fabs(e.volume_a),
+                                            std::fabs(e.volume_b)));
+            if (e.differing_volume <= tol) { status = "equal"; ++equal; }
+            else                           { ++changed; }
         }
-        const double delta = e.volume_b - e.volume_a;
-        char shift_buf[32];
-        if (e.in_a && e.in_b) {
-            std::snprintf(shift_buf, sizeof(shift_buf),
-                           "shift %.3f %s", e.center_shift_mm, u.c_str());
-        } else {
-            shift_buf[0] = '\0';
-        }
-        std::printf("%-30s  %-8s  %12.2f  %12.2f  %+12.2f  %s\n",
-                    e.part.c_str(), status.c_str(),
-                    e.volume_a, e.volume_b, delta, shift_buf);
+        std::printf("%-30s  %-10s  %12s  %12s  %12s  %12s\n",
+                    cli::printable(e.part).c_str(), status,
+                    a.volume(e.volume_a).c_str(), a.volume(e.volume_b).c_str(),
+                    delta(e.volume_b - e.volume_a).c_str(),
+                    differs.c_str());
     }
 
-    std::printf("\nTotals: %.2f -> %.2f %s (delta %+.2f, %+.2f%%)\n",
-                rep.total_volume_a, rep.total_volume_b, u3.c_str(),
-                rep.total_volume_b - rep.total_volume_a,
-                rep.total_volume_a > 1e-12
+    std::printf("\nTotals: %s -> %s %s (delta %s, %+.2f%%)\n",
+                a.volume(rep.total_volume_a).c_str(),
+                a.volume(rep.total_volume_b).c_str(), u3.c_str(),
+                delta(rep.total_volume_b - rep.total_volume_a).c_str(),
+                rep.total_volume_a > 0
                     ? 100.0 * (rep.total_volume_b - rep.total_volume_a) /
                         rep.total_volume_a
                     : 0.0);
     std::printf("Parts: %d equal, %d changed, %d added, %d removed\n",
                 equal, changed, added, removed);
-    return (changed + added + removed) > 0 ? 1 : 0;
+    return (changed + added + removed) > 0 ? cli::kExitDesign : cli::kExitOk;
 }
+
+}  // namespace
+
+int main(int argc, char** argv) { return cli::run(argc, argv, kUsage, tool); }

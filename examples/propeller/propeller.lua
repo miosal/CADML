@@ -71,7 +71,9 @@ end
 
 -- ─── Per-radial-station accessors ─────────────────────────────────
 
-local R_MIN = HUB_R         -- blade root sits at hub radius
+-- The root starts 1 mm inside the hub, so that blade and hub overlap
+-- and the union is one solid.
+local R_MIN = HUB_R - 1
 local R_TIP = R             -- blade tip at prop radius
 local DR    = R_TIP - R_MIN
 

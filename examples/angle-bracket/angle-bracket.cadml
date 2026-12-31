@@ -1,4 +1,4 @@
-version 0.3
+version 0.4
 units mm
 description "Right-angle structural bracket with mounting holes — the kind of stamped or extruded steel angle you'd buy by the meter from a hardware catalog. Two legs at 90 degrees, each with three M5 clearance holes on a regular spacing. The L-profile is traced as a path; mounting holes are extrude+circle cuts subtracted via difference. Demonstrates the workhorse pattern: 2D path for the silhouette, plus per-feature cylindrical cuts for fastener clearance."
 
@@ -42,7 +42,7 @@ param edge     = 8
     <!-- Three holes through the vertical leg (drilled in +X). Same
          pattern, rotated 90 deg around Y instead. -->
     <for var="i" from="0" to="2" steps="3">
-      <group transform="translate({thick + 1}, {edge + (leg-l - 2 * edge) * i / 2}, {leg-w / 2}) rotate(90, 0, 1, 0)">
+      <group transform="translate(-1, {edge + (leg-l - 2 * edge) * i / 2}, {leg-w / 2}) rotate(90, 0, 1, 0)">
         <extrude height="{thick + 2}">
           <circle r="{hole-d / 2}"/>
         </extrude>

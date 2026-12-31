@@ -6,11 +6,18 @@
 #include "flat_modifier_tolerances.hpp"
 
 #include <manifold/manifold.h>
+#include <manifold/polygon.h>
+#include <numeric>
+#include <tuple>
 #include <clipper2/clipper.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <limits>
+#include <set>
 #include <stdexcept>
+#include <unordered_map>
 #include <utility>
 
 namespace cadml::engine::detail {
@@ -29,6 +36,26 @@ void emit_triangle(FlatMesh& m,
     m.indices.push_back(b);
     m.indices.push_back(c);
     m.triangle_node.push_back(source_node);
+}
+
+// Turn a closed mesh the right way out: with outward faces the volume
+// enclosed is positive.
+void face_outward(FlatMesh& m) {
+    if (m.vertices.empty()) return;
+    // Measured from a point on the mesh, so that a part far from the
+    // origin loses no precision.
+    const Vec3 o = m.vertices.front();
+    double volume = 0;
+    for (std::size_t i = 0; i + 2 < m.indices.size(); i += 3) {
+        const Vec3 a = m.vertices[m.indices[i]] - o;
+        const Vec3 b = m.vertices[m.indices[i + 1]] - o;
+        const Vec3 c = m.vertices[m.indices[i + 2]] - o;
+        volume += a.dot(b.cross(c));
+    }
+    if (volume >= 0) return;
+    for (std::size_t i = 0; i + 2 < m.indices.size(); i += 3) {
+        std::swap(m.indices[i + 1], m.indices[i + 2]);
+    }
 }
 
 }  // namespace
@@ -80,111 +107,33 @@ double polygon_signed_area(const Polygon2D& p) {
 
 void ensure_ccw(Polygon2D& p) {
     if (p.points.size() < 3) return;
+    // The first point stays first: the sections of a loft are joined
+    // point by point.
     if (polygon_signed_area(p) < 0) {
-        std::reverse(p.points.begin(), p.points.end());
+        std::reverse(p.points.begin() + 1, p.points.end());
     }
 }
 
-// ─── triangulate_polygon (ear clipping) ───────────────────────────────
+// ─── triangulate_polygon ──────────────────────────────────────────────
 //
-// Standard O(N²) ear-clipping for a simple CCW polygon. Replaces the
-// centroid-fan that used to live in extrude_linear and revolve, which
-// only worked for convex profiles — concave shapes (L-bracket,
-// U-channel, plus, gear teeth) silently rendered with crossed cap
-// triangles before. Ear-clipping handles arbitrary simple polygons,
-// including the convex case (every vertex is an ear so it produces a
-// fan-shaped result).
-
-namespace {
-
-// Signed double-area of triangle (a, b, c). Positive → CCW.
-double tri_area2(Vec2 a, Vec2 b, Vec2 c) {
-    return (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
-}
-
-// Whether `p` lies inside (or on the boundary of) triangle (a, b, c).
-// Used as a guard inside the ear test: if any *other* polygon vertex
-// is inside the candidate ear, that ear is invalid. Boundary points
-// also disqualify so the algorithm doesn't carve off triangles whose
-// edges pass through other polygon vertices.
-bool point_in_triangle(Vec2 p, Vec2 a, Vec2 b, Vec2 c) {
-    const double s1 = tri_area2(a, b, p);
-    const double s2 = tri_area2(b, c, p);
-    const double s3 = tri_area2(c, a, p);
-    const bool all_nonneg = (s1 >= 0 && s2 >= 0 && s3 >= 0);
-    const bool all_nonpos = (s1 <= 0 && s2 <= 0 && s3 <= 0);
-    return all_nonneg || all_nonpos;
-}
-
-}  // namespace
+// The kernel's ear clipping: it takes a profile of any size in good time,
+// and gives a closed cap even for one that touches or crosses itself.
 
 std::vector<std::array<std::uint32_t, 3>>
 triangulate_polygon(const Polygon2D& poly) {
     std::vector<std::array<std::uint32_t, 3>> out;
-    const auto N = static_cast<std::uint32_t>(poly.points.size());
-    if (N < 3) return out;
-    if (N == 3) { out.push_back({ 0u, 1u, 2u }); return out; }
+    if (poly.points.size() < 3) return out;
 
-    // Doubly-linked list of remaining vertex indices into poly.points.
-    // Using arrays of indices (rather than rebuilding the polygon) keeps
-    // the output indices stable to the input numbering, which matters:
-    // callers (extrude_linear / revolve / cap-emit in revolve) reuse
-    // these indices to address into a vertex ring, so any renumbering
-    // here would silently corrupt cap windings.
-    std::vector<std::uint32_t> prev_v(N), next_v(N);
-    for (std::uint32_t i = 0; i < N; ++i) {
-        prev_v[i] = (i + N - 1) % N;
-        next_v[i] = (i + 1) % N;
+    manifold::SimplePolygon outline;
+    outline.reserve(poly.points.size());
+    for (const auto& p : poly.points) outline.push_back({ p.x, p.y });
+    const auto triangles = manifold::Triangulate({ outline });
+    out.reserve(triangles.size());
+    for (const auto& t : triangles) {
+        out.push_back({ static_cast<std::uint32_t>(t[0]),
+                        static_cast<std::uint32_t>(t[1]),
+                        static_cast<std::uint32_t>(t[2]) });
     }
-
-    // Convex at v iff cross(prev→v, v→next) > 0 (CCW polygon).
-    // Reflex (concave) vertices are NEVER ears.
-    auto is_convex_at = [&](std::uint32_t v) {
-        const auto& a = poly.points[prev_v[v]];
-        const auto& b = poly.points[v];
-        const auto& c = poly.points[next_v[v]];
-        return tri_area2(a, b, c) > 0.0;
-    };
-
-    auto is_ear = [&](std::uint32_t v) {
-        if (!is_convex_at(v)) return false;
-        const auto& a = poly.points[prev_v[v]];
-        const auto& b = poly.points[v];
-        const auto& c = poly.points[next_v[v]];
-        // Walk every OTHER remaining vertex; if any reflex vertex sits
-        // inside (a, b, c), the ear is invalid (cutting it would
-        // produce a triangle that overlaps the rest of the polygon).
-        // Optimisation: only reflex vertices need to be tested — convex
-        // ones can never be inside a same-polygon triangle. We skip the
-        // check for simplicity (N is typically small).
-        for (std::uint32_t k = next_v[next_v[v]]; k != prev_v[v]; k = next_v[k]) {
-            if (point_in_triangle(poly.points[k], a, b, c)) return false;
-        }
-        return true;
-    };
-
-    std::uint32_t remaining = N;
-    std::uint32_t v = 0;
-    while (remaining > 3) {
-        bool found = false;
-        // One full sweep — if no ear is found in `remaining` candidates
-        // the polygon is non-simple (self-intersecting / wound CW /
-        // duplicate vertices) and we bail out with a partial result.
-        for (std::uint32_t scan = 0; scan < remaining; ++scan) {
-            if (is_ear(v)) {
-                out.push_back({ prev_v[v], v, next_v[v] });
-                next_v[prev_v[v]] = next_v[v];
-                prev_v[next_v[v]] = prev_v[v];
-                v = next_v[v];
-                --remaining;
-                found = true;
-                break;
-            }
-            v = next_v[v];
-        }
-        if (!found) return out;
-    }
-    out.push_back({ prev_v[v], v, next_v[v] });
     return out;
 }
 
@@ -216,16 +165,24 @@ Polygon2D tessellate_rect(double x, double y, double width, double height,
     // Rounded: emit `corner_segments` arc points per corner. Each
     // corner sweeps 90°; the four corners together close the path.
     // Order is CCW: bottom-right → top-right → top-left → bottom-left.
-    if (corner_segments < 1) corner_segments = 8;
+    if (corner_segments < 1) corner_segments = kRectCornerSegments;
     const int steps = corner_segments;
     p.points.reserve(steps * 4);
 
+    const double eps = 1e-9 * std::max(width, height);
+    auto same = [eps](const Vec2& a, const Vec2& b) {
+        return std::abs(a.x - b.x) <= eps && std::abs(a.y - b.y) <= eps;
+    };
     auto arc = [&](double cx, double cy, double a0) {
         // Quarter-arc starting at angle a0, sweeping +π/2 CCW.
         for (int i = 0; i <= steps; ++i) {
             const double t = a0 + (kPi * 0.5) * (double(i) / double(steps));
-            p.points.push_back({ cx + rx * std::cos(t),
-                                  cy + ry * std::sin(t) });
+            const Vec2 q{ cx + rx * std::cos(t), cy + ry * std::sin(t) };
+            // Fully round ends leave no straight edge between two arcs,
+            // so they meet at one point. A repeated point makes the
+            // extruded solid non-manifold; keep one.
+            if (!p.points.empty() && same(p.points.back(), q)) continue;
+            p.points.push_back(q);
         }
     };
 
@@ -233,10 +190,28 @@ Polygon2D tessellate_rect(double x, double y, double width, double height,
     arc(x + width  - rx, y + height - ry,  0.0);        // top-right
     arc(x          + rx, y + height - ry,  kPi * 0.5);  // top-left
     arc(x          + rx, y          + ry,  kPi);        // bottom-left
+    if (p.points.size() > 1 && same(p.points.front(), p.points.back())) {
+        p.points.pop_back();
+    }
     return p;
 }
 
 // ─── tessellate_circle ────────────────────────────────────────────────
+
+int curve_segments(double radius, double tolerance) {
+    // A regular polygon of n sides inside a circle of radius r is at most
+    // r * (1 - cos(pi / n)) away from it.
+    double n = kCurveSegmentsMax;
+    if (radius > tolerance && tolerance > 0) {
+        n = std::min(n, std::ceil(kPi / std::acos(1.0 - tolerance / radius)));
+    } else if (tolerance > 0) {
+        n = kCircleSegmentsMin;
+    }
+    // A multiple of four puts a point on each axis, so a circle is as wide
+    // as it is tall.
+    return std::clamp(static_cast<int>(std::ceil(n / 4)) * 4,
+                      kCircleSegmentsMin, kCurveSegmentsMax);
+}
 
 Polygon2D tessellate_circle(double cx, double cy, double radius,
                               int segments)
@@ -292,92 +267,69 @@ Polygon2D tessellate_circle(double cx, double cy, double radius,
 
 // ─── tessellate_path ──────────────────────────────────────────────────
 //
-// Mini SVG-path parser supporting the geometric subset commonly used
-// in real-world SVG assets:
-//
-//   M / m  moveto (absolute / relative). Implicit-lineto chain
-//          for trailing coordinate pairs.
-//   L / l  lineto.
-//   H / h  horizontal lineto.
-//   V / v  vertical lineto.
-//   C / c  cubic Bezier (3 control points).
-//   S / s  smooth cubic — reflects previous cubic's last control point.
-//   Q / q  quadratic Bezier (1 control point).
-//   T / t  smooth quadratic — reflects previous quadratic's control point.
-//   A / a  elliptical arc (rx, ry, x-axis-rotation, large-arc, sweep, x, y).
-//   Z / z  close path (no-op for Polygon2D — caller closes implicitly).
-//
-// Curves are flattened into line segments via adaptive de Casteljau
-// subdivision; arcs are converted to a sequence of ≤ 90° cubic
-// Beziers (the standard cubic-approximation-of-arcs trick) and run
-// through the same flattener. The subdivision tolerance is the SAME
-// chord-deviation bound as the circle sagitta (kCircleSagitta = 0.005
-// document units), so an arc drawn via <path> flattens as finely as the
-// same arc drawn via <circle> — curve quality is independent of which
-// primitive produced it. Could be exposed as a `<path>` attribute later
-// if real assets demand finer control.
-//
-// Out-of-grammar tokens (e.g. an unrecognised command letter)
-// terminate parsing cleanly; the caller sees whatever was emitted
-// up to that point. Empty / malformed inputs return an empty
-// polygon. Subpath chaining (multiple M's) is honoured for the
-// pen-position semantics but the result is still flattened into
-// one Polygon2D — the current consumer (extrude / revolve) can't
-// represent multi-loop polygons anyway.
+// Curves are cut into straight pieces by halving them until each piece is
+// within the tolerance of its chord; arcs are first turned into cubics of
+// at most a quarter turn.
 
 namespace {
 
-// Local aliases for the public constants — kept so existing
-// references at this scope (e.g. `kPathTolerance` in flatten_bezier)
-// resolve without qualifying. Both MUST match the header's values.
-using ::cadml::kPathTolerance;
-constexpr int    kMaxSubdivDepth = ::cadml::kBezierMaxSubdivDepth;
+bool is_path_separator(char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == ',';
+}
 
-// Walk one number out of `s` starting at `pos`. Skips leading
-// whitespace and commas. Returns nullopt at end-of-string or if
-// the next non-separator char isn't a number-start. Advances `pos`
-// past whatever it consumed (only on success — failure leaves
-// `pos` at the offending non-numeric character).
+// Read one number at `pos`, after any separators. As in SVG a number ends
+// where it can go no further, so `.5.5` is 0.5 and 0.5 and `1-2` is 1 and
+// -2. On failure `pos` stays at the text that is not a number.
 std::optional<double> next_number(std::string_view s, std::size_t& pos) {
-    auto is_sep = [](char c) {
-        return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == ',';
+    const auto is_digit = [&](std::size_t i) {
+        return i < s.size() && std::isdigit(static_cast<unsigned char>(s[i]));
     };
-    while (pos < s.size() && is_sep(s[pos])) ++pos;
-    if (pos >= s.size()) return std::nullopt;
+    while (pos < s.size() && is_path_separator(s[pos])) ++pos;
 
-    const char c0 = s[pos];
-    if (!(std::isdigit(static_cast<unsigned char>(c0)) ||
-          c0 == '-' || c0 == '+' || c0 == '.')) {
+    std::size_t end = pos;
+    if (end < s.size() && (s[end] == '-' || s[end] == '+')) ++end;
+    const std::size_t digits = end;
+    while (is_digit(end)) ++end;
+    if (end < s.size() && s[end] == '.') {
+        ++end;
+        while (is_digit(end)) ++end;
+    }
+    if (end == digits || (end == digits + 1 && s[digits] == '.')) {
         return std::nullopt;
     }
-
-    const std::size_t start = pos;
-    if (s[pos] == '-' || s[pos] == '+') ++pos;
-    while (pos < s.size() && (std::isdigit(static_cast<unsigned char>(s[pos]))
-                                || s[pos] == '.')) ++pos;
-    if (pos < s.size() && (s[pos] == 'e' || s[pos] == 'E')) {
-        ++pos;
-        if (pos < s.size() && (s[pos] == '-' || s[pos] == '+')) ++pos;
-        while (pos < s.size() &&
-                std::isdigit(static_cast<unsigned char>(s[pos]))) ++pos;
+    if (end < s.size() && (s[end] == 'e' || s[end] == 'E')) {
+        std::size_t exp = end + 1;
+        if (exp < s.size() && (s[exp] == '-' || s[exp] == '+')) ++exp;
+        if (is_digit(exp)) {
+            while (is_digit(exp)) ++exp;
+            end = exp;
+        }
     }
-    return cadml::parse_double_strict(s.substr(start, pos - start));
+    const auto value = cadml::parse_double_strict(s.substr(pos, end - pos));
+    if (value) pos = end;
+    return value;
 }
 
 // Adaptive flattening of a cubic Bezier from (x0,y0) to (x3,y3) with
 // control points (x1,y1) and (x2,y2). Recursive de Casteljau split:
-// if both control points are within `tol` of the chord (p0→p3), emit
-// the endpoint as a polyline vertex; otherwise split at t=0.5 and
-// recurse on both halves. `depth` caps recursion so a degenerate
-// curve can't explode triangle counts. Caller appends p3 and updates
-// pen position implicitly through `append`.
-void flatten_cubic(Polygon2D& poly,
+// if both control points are within the tolerance of the chord (p0→p3),
+// emit the endpoint as a polyline vertex; otherwise split at t=0.5 and
+// recurse on both halves.
+// Add a point to an outline while the path has `room` for one.
+void add_point(Polygon2D& poly, Vec2 p, std::size_t& room) {
+    if (room == 0) return;
+    --room;
+    poly.points.push_back(p);
+}
+
+void flatten_cubic(Polygon2D& poly, std::size_t& room,
                     double x0, double y0,
                     double x1, double y1,
                     double x2, double y2,
                     double x3, double y3,
-                    double tol, int depth)
+                    const CurveAccuracy& accuracy, int depth)
 {
+    if (room == 0) return;
     // Perpendicular distance from a point to the chord (p0, p3).
     // For degenerate chords (p0 == p3) fall back to distance from p0
     // so a tight loop still flattens.
@@ -392,10 +344,11 @@ void flatten_cubic(Polygon2D& poly,
         return std::abs(cross) / std::sqrt(chord_len2);
     };
 
-    if (depth >= kMaxSubdivDepth ||
-        (perp_dist(x1, y1) < tol && perp_dist(x2, y2) < tol))
+    if (depth >= accuracy.max_depth ||
+        (perp_dist(x1, y1) < accuracy.tolerance &&
+         perp_dist(x2, y2) < accuracy.tolerance))
     {
-        poly.points.push_back({ x3, y3 });
+        add_point(poly, { x3, y3 }, room);
         return;
     }
 
@@ -407,10 +360,10 @@ void flatten_cubic(Polygon2D& poly,
     const double m123x  = (m12x + m23x) * 0.5,  m123y  = (m12y + m23y) * 0.5;
     const double m0123x = (m012x + m123x) * 0.5, m0123y = (m012y + m123y) * 0.5;
 
-    flatten_cubic(poly, x0,     y0,     m01x,  m01y,
-                          m012x, m012y, m0123x, m0123y, tol, depth + 1);
-    flatten_cubic(poly, m0123x, m0123y, m123x, m123y,
-                          m23x,  m23y,  x3,     y3,     tol, depth + 1);
+    flatten_cubic(poly, room, x0,     y0,     m01x,  m01y,
+                  m012x, m012y, m0123x, m0123y, accuracy, depth + 1);
+    flatten_cubic(poly, room, m0123x, m0123y, m123x, m123y,
+                  m23x,  m23y,  x3,     y3,     accuracy, depth + 1);
 }
 
 // Flatten a quadratic by promoting it to a cubic. The standard
@@ -418,17 +371,17 @@ void flatten_cubic(Polygon2D& poly,
 // 2/3 of the way from each endpoint toward the quadratic's lone
 // control point. The cubic and quadratic trace identical curves;
 // reusing flatten_cubic keeps the subdivision logic in one place.
-void flatten_quadratic(Polygon2D& poly,
+void flatten_quadratic(Polygon2D& poly, std::size_t& room,
                         double x0, double y0,
                         double x1, double y1,    // quad control point
                         double x2, double y2,
-                        double tol, int depth)
+                        const CurveAccuracy& accuracy)
 {
     const double c1x = x0 + (2.0 / 3.0) * (x1 - x0);
     const double c1y = y0 + (2.0 / 3.0) * (y1 - y0);
     const double c2x = x2 + (2.0 / 3.0) * (x1 - x2);
     const double c2y = y2 + (2.0 / 3.0) * (y1 - y2);
-    flatten_cubic(poly, x0, y0, c1x, c1y, c2x, c2y, x2, y2, tol, depth);
+    flatten_cubic(poly, room, x0, y0, c1x, c1y, c2x, c2y, x2, y2, accuracy, 0);
 }
 
 // Flatten an elliptical arc per SVG 1.1 appendix B.2.4. Endpoint
@@ -441,18 +394,18 @@ void flatten_quadratic(Polygon2D& poly,
 //   * end == start → no-op (per SVG spec).
 //   * |radii| too small to span the chord → scale up uniformly
 //     (also per SVG spec).
-void flatten_arc(Polygon2D& poly,
+void flatten_arc(Polygon2D& poly, std::size_t& room,
                   double x0, double y0,
                   double rx, double ry, double phi_deg,
                   bool large_arc, bool sweep,
                   double x1, double y1,
-                  double tol)
+                  const CurveAccuracy& accuracy)
 {
     if (std::abs(x1 - x0) < 1e-12 && std::abs(y1 - y0) < 1e-12) return;
     rx = std::abs(rx);
     ry = std::abs(ry);
     if (rx < 1e-12 || ry < 1e-12) {
-        poly.points.push_back({ x1, y1 });
+        add_point(poly, { x1, y1 }, room);
         return;
     }
 
@@ -509,6 +462,21 @@ void flatten_arc(Polygon2D& poly,
     if (!sweep && dtheta > 0)        dtheta -= 2 * kPi;
     else if ( sweep && dtheta < 0)   dtheta += 2 * kPi;
 
+    if (accuracy.true_arcs) {
+        const double turn = std::abs(dtheta) / (2 * kPi);
+        const int steps = std::max(1, static_cast<int>(std::ceil(
+            turn * curve_segments(std::max(rx, ry), accuracy.tolerance))));
+        for (int i = 1; i < steps; ++i) {
+            const double t = theta1 + dtheta * i / steps;
+            add_point(poly, {
+                cx + cos_phi * rx * std::cos(t) - sin_phi * ry * std::sin(t),
+                cy + sin_phi * rx * std::cos(t) + cos_phi * ry * std::sin(t) },
+                room);
+        }
+        add_point(poly, { x1, y1 }, room);
+        return;
+    }
+
     // Step 6: split the arc into ≤ 90° segments and emit each as a
     // cubic Bezier approximation. The k-coefficient comes from the
     // standard "two-control-point cubic approximating a circular
@@ -541,22 +509,24 @@ void flatten_arc(Polygon2D& poly,
         const auto [pb_x, pb_y] = eval_arc(t_b);
         const auto [ta_x, ta_y] = eval_arc_tangent(t_a);
         const auto [tb_x, tb_y] = eval_arc_tangent(t_b);
-        flatten_cubic(poly,
+        flatten_cubic(poly, room,
             pa_x,             pa_y,
             pa_x + k * ta_x,  pa_y + k * ta_y,
             pb_x - k * tb_x,  pb_y - k * tb_y,
             pb_x,             pb_y,
-            tol, 0);
+            accuracy, 0);
     }
 }
 
 }  // namespace
 
-Polygon2D tessellate_path(std::string_view d) {
-    Polygon2D poly;
-    char cmd = 0;             // current command letter (case preserved)
+PathOutlines tessellate_path(std::string_view d, const CurveAccuracy& accuracy) {
+    PathOutlines out;
+    Polygon2D* poly = nullptr;      // the outline being drawn
+    char cmd = 0;                   // current command letter (case preserved)
+    bool closed = false;            // the last command was Z
     double pen_x = 0, pen_y = 0;
-    double subpath_start_x = 0, subpath_start_y = 0;
+    double start_x = 0, start_y = 0;
 
     // Smooth-curve state: S/s reflects last_cubic_ctrl across the
     // current pen position; T/t does the same for last_quad_ctrl.
@@ -567,249 +537,384 @@ Polygon2D tessellate_path(std::string_view d) {
     bool last_was_cubic = false;
     bool last_was_quad  = false;
 
-    std::size_t pos = 0;
+    // One more than the path may have, so that none left means too many.
+    std::size_t room = accuracy.max_points + 1;
 
-    auto append_point = [&](double x, double y) {
-        poly.points.push_back({ x, y });
+    std::size_t pos = 0;
+    const auto skip_separators = [&] {
+        while (pos < d.size() && is_path_separator(d[pos])) ++pos;
+    };
+    // The text at `pos`, for a message.
+    const auto token = [&] {
+        std::size_t end = pos;
+        while (end < d.size() && end < pos + 16 && !is_path_separator(d[end])) {
+            ++end;
+        }
+        return "`" + std::string(d.substr(pos, end - pos)) + "` at character " +
+               std::to_string(pos + 1);
+    };
+    const auto begin_outline = [&](double x, double y) {
+        poly = &out.outlines.emplace_back();
+        add_point(*poly, { x, y }, room);
+        pen_x = start_x = x;
+        pen_y = start_y = y;
+    };
+    const auto line_to = [&](double x, double y) {
+        add_point(*poly, { x, y }, room);
         pen_x = x;
         pen_y = y;
     };
+    // Read the `count` numbers of the current command. The two flags of
+    // an arc are single digits that need no separator.
+    double arg[7];
+    const auto read_args = [&](int count) {
+        for (int i = 0; i < count; ++i) {
+            std::optional<double> v;
+            if ((cmd == 'A' || cmd == 'a') && (i == 3 || i == 4)) {
+                skip_separators();
+                if (pos < d.size() && (d[pos] == '0' || d[pos] == '1')) {
+                    v = d[pos++] - '0';
+                }
+            } else {
+                v = next_number(d, pos);
+            }
+            if (!v) {
+                skip_separators();
+                out.error = std::string("command `") + cmd + "` needs " +
+                    std::to_string(count) + " numbers, but " +
+                    (pos < d.size() ? "has " + token() : "the path ends") +
+                    " in place of number " + std::to_string(i + 1);
+                return false;
+            }
+            arg[i] = *v;
+        }
+        return true;
+    };
 
-    auto read_pair = [&]() -> std::optional<std::pair<double, double>> {
-        const auto x = next_number(d, pos);
-        if (!x) return std::nullopt;
-        const auto y = next_number(d, pos);
-        if (!y) return std::nullopt;
-        return std::pair<double, double>{ *x, *y };
-    };
-    auto read_one = [&]() -> std::optional<double> {
-        return next_number(d, pos);
-    };
-    // Read a 0/1 SVG flag (one digit, no exponent). Per SVG 1.1
-    // appendix the arc command's flags are exactly one digit each.
-    auto read_flag = [&]() -> std::optional<bool> {
-        // Skip separators.
-        while (pos < d.size() &&
-                (d[pos] == ' ' || d[pos] == '\t' || d[pos] == '\n' ||
-                 d[pos] == '\r' || d[pos] == ',')) ++pos;
-        if (pos >= d.size()) return std::nullopt;
-        const char c = d[pos];
-        if (c != '0' && c != '1') return std::nullopt;
-        ++pos;
-        return c == '1';
+    // An outline of three points or more that was left without Z.
+    const auto left_open = [&] {
+        return poly && !closed && poly->points.size() >= 3;
     };
 
-    while (pos < d.size()) {
-        // Skip separators before the next token.
-        while (pos < d.size() &&
-                (d[pos] == ' ' || d[pos] == '\t' || d[pos] == '\n' ||
-                 d[pos] == '\r' || d[pos] == ',')) ++pos;
+    while (out.error.empty()) {
+        if (room == 0) {
+            out.too_many = true;
+            out.outlines.clear();
+            return out;
+        }
+        skip_separators();
         if (pos >= d.size()) break;
 
-        const char c = d[pos];
-        if (std::isalpha(static_cast<unsigned char>(c))) {
-            cmd = c;
-            ++pos;
+        if (std::isalpha(static_cast<unsigned char>(d[pos]))) {
+            if (std::string_view("MmLlHhVvCcSsQqTtAaZz").find(d[pos]) ==
+                std::string_view::npos) {
+                out.error = std::string("unknown command `") + d[pos] +
+                            "` at character " + std::to_string(pos + 1) +
+                            "; the commands are M L H V C S Q T A Z";
+                break;
+            }
+            cmd = d[pos++];
             if (cmd == 'Z' || cmd == 'z') {
-                // Close-path is implicit for Polygon2D consumers; just
-                // reset pen to the subpath start so subsequent relative
-                // commands compose correctly. Don't emit a duplicate
-                // vertex (extrude / revolve close polygons themselves).
-                pen_x = subpath_start_x;
-                pen_y = subpath_start_y;
-                last_was_cubic = false;
-                last_was_quad  = false;
-                cmd = 0;
+                if (!poly) {
+                    out.error = "the path must start with M, not Z";
+                    break;
+                }
+                pen_x = start_x;
+                pen_y = start_y;
+                closed = true;
+                last_was_cubic = last_was_quad = false;
                 continue;
             }
-            // Unknown command: bail cleanly. Caller sees whatever
-            // was emitted up to here. Comment retained from the M/L
-            // -only era; the supported set has just grown.
-            const bool known =
-                cmd == 'M' || cmd == 'm' || cmd == 'L' || cmd == 'l' ||
-                cmd == 'H' || cmd == 'h' || cmd == 'V' || cmd == 'v' ||
-                cmd == 'C' || cmd == 'c' || cmd == 'S' || cmd == 's' ||
-                cmd == 'Q' || cmd == 'q' || cmd == 'T' || cmd == 't' ||
-                cmd == 'A' || cmd == 'a';
-            if (!known) return poly;
+        } else if (closed) {
+            out.error = "numbers after Z need a command: " + token();
+            break;
         }
-
-        if (cmd == 0) return poly;  // numbers without a leading command
+        const bool move = cmd == 'M' || cmd == 'm';
+        if (!poly && !move) {
+            out.error = "the path must start with M, not " +
+                        (cmd ? std::string(1, cmd) : token());
+            break;
+        }
+        // After Z the next outline starts where the closed one did.
+        if (closed && !move) begin_outline(start_x, start_y);
+        if (move && left_open()) out.open = true;
+        closed = false;
 
         const bool relative = std::islower(static_cast<unsigned char>(cmd)) != 0;
         const double rx0 = relative ? pen_x : 0.0;
         const double ry0 = relative ? pen_y : 0.0;
+        bool cubic = false, quad = false;
 
         switch (cmd) {
-            case 'M': case 'm': {
-                const auto p = read_pair();
-                if (!p) return poly;
-                append_point(rx0 + p->first, ry0 + p->second);
-                subpath_start_x = pen_x;
-                subpath_start_y = pen_y;
-                // After the first pair of an M, subsequent pairs are
-                // implicit linetos (per SVG spec).
+            case 'M': case 'm':
+                if (!read_args(2)) break;
+                begin_outline(rx0 + arg[0], ry0 + arg[1]);
+                // Further pairs after an M are lines.
                 cmd = (cmd == 'M') ? 'L' : 'l';
-                last_was_cubic = false;
-                last_was_quad  = false;
                 break;
-            }
-            case 'L': case 'l': {
-                const auto p = read_pair();
-                if (!p) return poly;
-                append_point(rx0 + p->first, ry0 + p->second);
-                last_was_cubic = false;
-                last_was_quad  = false;
+            case 'L': case 'l':
+                if (!read_args(2)) break;
+                line_to(rx0 + arg[0], ry0 + arg[1]);
                 break;
-            }
-            case 'H': case 'h': {
-                const auto x = read_one();
-                if (!x) return poly;
-                append_point(rx0 + *x, pen_y);
-                last_was_cubic = false;
-                last_was_quad  = false;
+            case 'H': case 'h':
+                if (!read_args(1)) break;
+                line_to(rx0 + arg[0], pen_y);
                 break;
-            }
-            case 'V': case 'v': {
-                const auto y = read_one();
-                if (!y) return poly;
-                append_point(pen_x, ry0 + *y);
-                last_was_cubic = false;
-                last_was_quad  = false;
+            case 'V': case 'v':
+                if (!read_args(1)) break;
+                line_to(pen_x, ry0 + arg[0]);
                 break;
-            }
-            case 'C': case 'c': {
-                const auto p1 = read_pair();
-                const auto p2 = read_pair();
-                const auto p3 = read_pair();
-                if (!p1 || !p2 || !p3) return poly;
-                const double x1 = rx0 + p1->first, y1 = ry0 + p1->second;
-                const double x2 = rx0 + p2->first, y2 = ry0 + p2->second;
-                const double x3 = rx0 + p3->first, y3 = ry0 + p3->second;
-                flatten_cubic(poly, pen_x, pen_y, x1, y1, x2, y2, x3, y3,
-                                kPathTolerance, 0);
-                pen_x = x3; pen_y = y3;
-                last_cubic_ctrl_x = x2; last_cubic_ctrl_y = y2;
-                last_was_cubic = true;
-                last_was_quad  = false;
-                break;
-            }
+            case 'C': case 'c':
             case 'S': case 's': {
-                const auto p2 = read_pair();
-                const auto p3 = read_pair();
-                if (!p2 || !p3) return poly;
-                // Smooth: implicit p1 = pen + (pen - last_cubic_ctrl).
-                // If previous command wasn't C/c/S/s, p1 = pen.
-                const double x1 = last_was_cubic
-                    ? 2 * pen_x - last_cubic_ctrl_x : pen_x;
-                const double y1 = last_was_cubic
-                    ? 2 * pen_y - last_cubic_ctrl_y : pen_y;
-                const double x2 = rx0 + p2->first, y2 = ry0 + p2->second;
-                const double x3 = rx0 + p3->first, y3 = ry0 + p3->second;
-                flatten_cubic(poly, pen_x, pen_y, x1, y1, x2, y2, x3, y3,
-                                kPathTolerance, 0);
+                const bool smooth = cmd == 'S' || cmd == 's';
+                if (!read_args(smooth ? 4 : 6)) break;
+                const double* a = arg;
+                // Smooth: the first control point mirrors the previous
+                // cubic's last one, or is the pen after any other command.
+                double x1 = last_was_cubic ? 2 * pen_x - last_cubic_ctrl_x : pen_x;
+                double y1 = last_was_cubic ? 2 * pen_y - last_cubic_ctrl_y : pen_y;
+                if (!smooth) {
+                    x1 = rx0 + a[0];
+                    y1 = ry0 + a[1];
+                    a += 2;
+                }
+                const double x2 = rx0 + a[0], y2 = ry0 + a[1];
+                const double x3 = rx0 + a[2], y3 = ry0 + a[3];
+                flatten_cubic(*poly, room, pen_x, pen_y, x1, y1, x2, y2,
+                              x3, y3, accuracy, 0);
                 pen_x = x3; pen_y = y3;
                 last_cubic_ctrl_x = x2; last_cubic_ctrl_y = y2;
-                last_was_cubic = true;
-                last_was_quad  = false;
+                cubic = true;
                 break;
             }
-            case 'Q': case 'q': {
-                const auto p1 = read_pair();
-                const auto p2 = read_pair();
-                if (!p1 || !p2) return poly;
-                const double x1 = rx0 + p1->first, y1 = ry0 + p1->second;
-                const double x2 = rx0 + p2->first, y2 = ry0 + p2->second;
-                flatten_quadratic(poly, pen_x, pen_y, x1, y1, x2, y2,
-                                    kPathTolerance, 0);
-                pen_x = x2; pen_y = y2;
-                last_quad_ctrl_x = x1; last_quad_ctrl_y = y1;
-                last_was_quad  = true;
-                last_was_cubic = false;
-                break;
-            }
+            case 'Q': case 'q':
             case 'T': case 't': {
-                const auto p2 = read_pair();
-                if (!p2) return poly;
-                const double x1 = last_was_quad
-                    ? 2 * pen_x - last_quad_ctrl_x : pen_x;
-                const double y1 = last_was_quad
-                    ? 2 * pen_y - last_quad_ctrl_y : pen_y;
-                const double x2 = rx0 + p2->first, y2 = ry0 + p2->second;
-                flatten_quadratic(poly, pen_x, pen_y, x1, y1, x2, y2,
-                                    kPathTolerance, 0);
+                const bool smooth = cmd == 'T' || cmd == 't';
+                if (!read_args(smooth ? 2 : 4)) break;
+                const double* a = arg;
+                double x1 = last_was_quad ? 2 * pen_x - last_quad_ctrl_x : pen_x;
+                double y1 = last_was_quad ? 2 * pen_y - last_quad_ctrl_y : pen_y;
+                if (!smooth) {
+                    x1 = rx0 + a[0];
+                    y1 = ry0 + a[1];
+                    a += 2;
+                }
+                const double x2 = rx0 + a[0], y2 = ry0 + a[1];
+                flatten_quadratic(*poly, room, pen_x, pen_y, x1, y1, x2, y2,
+                                  accuracy);
                 pen_x = x2; pen_y = y2;
                 last_quad_ctrl_x = x1; last_quad_ctrl_y = y1;
-                last_was_quad  = true;
-                last_was_cubic = false;
+                quad = true;
                 break;
             }
-            case 'A': case 'a': {
-                const auto rx     = read_one();
-                const auto ry     = read_one();
-                const auto phi    = read_one();
-                const auto large  = read_flag();
-                const auto sweep  = read_flag();
-                const auto endpt  = read_pair();
-                if (!rx || !ry || !phi || !large || !sweep || !endpt)
-                    return poly;
-                const double x1 = rx0 + endpt->first;
-                const double y1 = ry0 + endpt->second;
-                flatten_arc(poly, pen_x, pen_y, *rx, *ry, *phi,
-                              *large, *sweep, x1, y1, kPathTolerance);
+            default: {  // A, a
+                if (!read_args(7)) break;
+                const double x1 = rx0 + arg[5], y1 = ry0 + arg[6];
+                flatten_arc(*poly, room, pen_x, pen_y, arg[0], arg[1], arg[2],
+                            arg[3] != 0, arg[4] != 0, x1, y1, accuracy);
                 pen_x = x1; pen_y = y1;
-                last_was_cubic = false;
-                last_was_quad  = false;
                 break;
             }
-            default:
-                return poly;     // unreachable; known set guards above
         }
+        last_was_cubic = cubic;
+        last_was_quad  = quad;
     }
 
-    // Dedupe consecutive duplicate vertices. Authored shapes can
-    // produce them from two directions:
-    //   * Closed paths that come back to the starting M via curves
-    //     emit a final vertex coinciding with the first.
-    //   * Lua-generated profiles often have a "seam" point where a
-    //     flank ends at the same world position the next segment
-    //     (tip arc, root arc, etc.) begins — the gear's right-flank-
-    //     to-tip-arc transition is the canonical case.
-    // Ear-clipping and the side-face emitter both produce zero-area
-    // triangles on consecutive duplicates and the ear-test then
-    // (correctly) refuses every candidate, leaving a partial cap.
-    //
-    // Use a tight, ABSOLUTE tolerance — decoupled from the curve-
-    // flattening tolerance so changes to the latter don't perturb
-    // which seams collapse here. Legitimately distinct polygon
-    // vertices can be much closer together than the flattening
-    // tolerance — e.g., airfoil sections at small chord have their
-    // first-and-last points naturally within ~0.05 units of each
-    // other. Only collapse when the points are essentially identical.
-    if (poly.points.size() >= 2) {
-        const double tight_tol = 5e-4;
-        std::vector<Vec2> kept;
-        kept.reserve(poly.points.size());
-        for (const auto& p : poly.points) {
-            if (!kept.empty()) {
-                const auto& q = kept.back();
-                if (std::abs(p.x - q.x) < tight_tol &&
-                    std::abs(p.y - q.y) < tight_tol) continue;
-            }
-            kept.push_back(p);
+    if (left_open()) out.open = true;
+
+    // Drop a point that repeats the one before it, and a last point that
+    // repeats the first: a curve that returns to the start, or the seam
+    // between two generated segments. They would leave zero-area triangles
+    // and stop the cap triangulation. Only points that differ by rounding
+    // are the same: a profile drawn in metres has real ones a micrometre
+    // apart.
+    Vec2 lo{ 0, 0 }, hi{ 0, 0 };
+    if (!out.outlines.empty()) lo = hi = out.outlines.front().points.front();
+    for (const auto& outline : out.outlines) {
+        for (const auto& p : outline.points) {
+            lo = { std::min(lo.x, p.x), std::min(lo.y, p.y) };
+            hi = { std::max(hi.x, p.x), std::max(hi.y, p.y) };
         }
-        // Also collapse the wraparound seam if last == first.
-        if (kept.size() >= 2) {
-            const auto& a = kept.front();
-            const auto& b = kept.back();
-            if (std::abs(a.x - b.x) < tight_tol &&
-                std::abs(a.y - b.y) < tight_tol) {
-                kept.pop_back();
-            }
-        }
-        poly.points = std::move(kept);
     }
-    return poly;
+    const double same_point = 1e-9 * std::max(hi.x - lo.x, hi.y - lo.y);
+    const auto same = [&](Vec2 a, Vec2 b) {
+        return std::abs(a.x - b.x) <= same_point &&
+               std::abs(a.y - b.y) <= same_point;
+    };
+    for (auto& outline : out.outlines) {
+        std::vector<Vec2> kept;
+        kept.reserve(outline.points.size());
+        for (const auto& p : outline.points) {
+            if (kept.empty() || !same(p, kept.back())) kept.push_back(p);
+        }
+        if (kept.size() >= 2 && same(kept.front(), kept.back())) {
+            kept.pop_back();
+        }
+        outline.points = std::move(kept);
+    }
+    // A move with nothing drawn after it, or a single line, encloses nothing.
+    std::erase_if(out.outlines, [](const Polygon2D& outline) {
+        return outline.points.size() < 3;
+    });
+    return out;
+}
+
+// ─── Outlines of one profile ──────────────────────────────────────────
+
+namespace {
+
+// Where outlines touch, their edges do not say whether they also cross
+// there; the areas do. `outlines` has one that touches itself, or two that
+// touch each other.
+bool touching_outlines_cross(const std::vector<const Polygon2D*>& outlines) {
+    // The clipping library works in whole numbers. Give it the outlines
+    // about their middle and 2 across, to eight decimals.
+    Vec2 lo = outlines.front()->points.front(), hi = lo;
+    for (const auto* outline : outlines) {
+        for (const auto& p : outline->points) {
+            lo = { std::min(lo.x, p.x), std::min(lo.y, p.y) };
+            hi = { std::max(hi.x, p.x), std::max(hi.y, p.y) };
+        }
+    }
+    const Vec2 middle = (lo + hi) * 0.5;
+    const double unit = std::max(hi.x - lo.x, hi.y - lo.y) * 0.5;
+    constexpr int kDecimals = 8;
+    Clipper2Lib::PathsD paths;
+    double length = 0;
+    for (const auto* outline : outlines) {
+        auto& path = paths.emplace_back();
+        Vec2 last = outline->points.back();
+        for (const auto& p : outline->points) {
+            path.emplace_back((p.x - middle.x) / unit, (p.y - middle.y) / unit);
+            length += std::hypot(p.x - last.x, p.y - last.y) / unit;
+            last = p;
+        }
+    }
+    const double rounding = 2e-8 * length;
+    using Clipper2Lib::FillRule;
+    if (paths.size() == 1) {
+        // A loop drawn the other way round, or twice, counts otherwise in
+        // the area of the outline than in that of what it encloses.
+        const double enclosed = Clipper2Lib::Area(
+            Clipper2Lib::Union(paths, FillRule::EvenOdd, kDecimals));
+        return std::abs(std::abs(Clipper2Lib::Area(paths)) -
+                        std::abs(enclosed)) > rounding;
+    }
+    // Two that do not cross are apart, or one lies inside the other.
+    const double shared = std::abs(Clipper2Lib::Area(Clipper2Lib::Intersect(
+        { paths[0] }, { paths[1] }, FillRule::EvenOdd, kDecimals)));
+    const double smaller = std::min(std::abs(Clipper2Lib::Area(paths[0])),
+                                    std::abs(Clipper2Lib::Area(paths[1])));
+    return shared > rounding && smaller - shared > rounding;
+}
+
+}  // namespace
+
+bool outlines_cross(const std::vector<Polygon2D>& outlines) {
+    struct Edge {
+        Vec2 a, b;
+        double min_x, max_x;
+        std::size_t outline, at;
+    };
+    std::vector<Edge> edges;
+    double size = 0;
+    for (std::size_t o = 0; o < outlines.size(); ++o) {
+        const auto& points = outlines[o].points;
+        const auto n = points.size();
+        for (std::size_t i = 0; i < n; ++i) {
+            const Vec2 a = points[i], b = points[(i + 1) % n];
+            edges.push_back({ a, b, std::min(a.x, b.x), std::max(a.x, b.x), o, i });
+            size = std::max({ size, std::abs(a.x), std::abs(a.y) });
+        }
+    }
+    std::sort(edges.begin(), edges.end(),
+              [](const Edge& p, const Edge& q) { return p.min_x < q.min_x; });
+
+    // How far `p` is to the left of the line through `e`, times its length.
+    // An end closer to the other edge than `near` only touches it.
+    const double near = 1e-9 * size;
+    const auto side = [&](const Edge& e, Vec2 p) {
+        const Vec2 along = e.b - e.a;
+        const double s = along.cross(p - e.a);
+        return std::abs(s) <= near * std::hypot(along.x, along.y) ? 0.0 : s;
+    };
+    const auto neighbours = [&](const Edge& p, const Edge& q) {
+        const auto n = outlines[p.outline].points.size();
+        return p.outline == q.outline &&
+               ((p.at + 1) % n == q.at || (q.at + 1) % n == p.at);
+    };
+    std::set<std::pair<std::size_t, std::size_t>> touching;
+    for (std::size_t i = 0; i < edges.size(); ++i) {
+        const Edge& p = edges[i];
+        for (std::size_t j = i + 1;
+             j < edges.size() && edges[j].min_x <= p.max_x + near; ++j) {
+            const Edge& q = edges[j];
+            if (std::min(q.a.y, q.b.y) > std::max(p.a.y, p.b.y) + near ||
+                std::min(p.a.y, p.b.y) > std::max(q.a.y, q.b.y) + near) {
+                continue;
+            }
+            const double pq = side(p, q.a) * side(p, q.b);
+            const double qp = side(q, p.a) * side(q, p.b);
+            if (pq < 0 && qp < 0) return true;
+            if (pq <= 0 && qp <= 0 && !neighbours(p, q)) {
+                touching.insert(std::minmax(p.outline, q.outline));
+            }
+        }
+    }
+    return std::any_of(touching.begin(), touching.end(), [&](const auto& pair) {
+        std::vector<const Polygon2D*> both{ &outlines[pair.first] };
+        if (pair.second != pair.first) both.push_back(&outlines[pair.second]);
+        return touching_outlines_cross(both);
+    });
+}
+
+std::vector<int> nesting_depths(const std::vector<Polygon2D>& outlines) {
+    double size = 0;
+    for (const auto& outline : outlines) {
+        for (const auto& p : outline.points) {
+            size = std::max({ size, std::abs(p.x), std::abs(p.y) });
+        }
+    }
+    const double near = 1e-9 * size;
+    // Where `p` is: 1 inside the outline, -1 outside, 0 on it. Even-odd
+    // test of a ray from `p` towards +x.
+    const auto side = [&](Vec2 p, const Polygon2D& outline) {
+        bool in = false;
+        const auto n = outline.points.size();
+        for (std::size_t i = 0; i < n; ++i) {
+            const Vec2 a = outline.points[i], b = outline.points[(i + 1) % n];
+            const Vec2 ab = b - a, ap = p - a;
+            const double along = ap.dot(ab), length_sq = ab.dot(ab);
+            if (std::abs(ab.cross(ap)) <= near * std::sqrt(length_sq) &&
+                along >= -near && along <= length_sq + near) {
+                return 0;
+            }
+            if ((a.y > p.y) != (b.y > p.y) &&
+                p.x < a.x + (b.x - a.x) * (p.y - a.y) / (b.y - a.y)) {
+                in = !in;
+            }
+        }
+        return in ? 1 : -1;
+    };
+    // Outlines may touch, so the place of one is that of the first of its
+    // corners, or else of the middles of its edges, that is not on the
+    // other. One that lies on the other all the way round is not inside.
+    const auto inside = [&](const Polygon2D& inner, const Polygon2D& outer) {
+        const auto n = inner.points.size();
+        for (std::size_t i = 0; i < 2 * n; ++i) {
+            const Vec2 p = i < n ? inner.points[i]
+                : (inner.points[i - n] + inner.points[(i - n + 1) % n]) * 0.5;
+            if (const int s = side(p, outer)) return s > 0;
+        }
+        return false;
+    };
+    std::vector<int> depths(outlines.size(), 0);
+    for (std::size_t i = 0; i < outlines.size(); ++i) {
+        for (std::size_t j = 0; j < outlines.size(); ++j) {
+            if (i != j && inside(outlines[i], outlines[j])) ++depths[i];
+        }
+    }
+    return depths;
 }
 
 // ─── extrude_linear ───────────────────────────────────────────────────
@@ -825,7 +930,7 @@ Polygon2D tessellate_path(std::string_view d) {
 //   [ N    .. 2N-1  ] — top    ring (z=height)
 //
 // Per-vertex normals are computed lazily — set to zero here; a
-// follow-up pass can normalize. Slice B2.0 keeps this simple.
+// follow-up pass can normalize.
 
 FlatMesh extrude_linear(const Polygon2D& profile_in,
                           double height,
@@ -974,13 +1079,8 @@ FlatMesh revolve(const Polygon2D& profile_in,
     // Side faces: connect ring r to ring r+1 (or r→0 if closed and
     // r is the last). Each ring step produces P quads × 2 triangles.
     //
-    // Winding: a CCW profile in 2D with the rotation around +axis
-    // produces outward-facing side faces with the ordering
-    // (a0, b1, a1) + (a0, b0, b1). The "naive" (a0, a1, b1) + (a0, b1, b0)
-    // gives inward-facing normals (verified algebraically and via the
-    // path_all_faces_outward checker on a closed revolve), which makes
-    // the surface get back-face-culled in the renderer and breaks
-    // unions with neighbouring solids.
+    // The winding is right for a profile at x >= 0 turned the positive way
+    // about +y or +z; face_outward() below corrects the other cases.
     const std::uint32_t last = closed ? ring_count : ring_count - 1;
     for (std::uint32_t r = 0; r < last; ++r) {
         const auto r_next = (r + 1) % ring_count;
@@ -1018,12 +1118,13 @@ FlatMesh revolve(const Polygon2D& profile_in,
                                             ring_base + t[2], source_node);
             }
         };
-        // Start cap: faces back along the rotation; flip winding.
-        add_cap(0, /*flip=*/true);
-        // End cap: faces forward; CCW.
-        add_cap((ring_count - 1) * P, /*flip=*/false);
+        // Each cap runs along its ring the opposite way to the side
+        // faces, so that every edge is shared once in each direction.
+        add_cap(0, /*flip=*/false);
+        add_cap((ring_count - 1) * P, /*flip=*/true);
     }
 
+    face_outward(m);
     return m;
 }
 
@@ -1252,8 +1353,15 @@ FlatMesh sweep_along_helix(const Polygon2D& profile_in,
             const std::uint32_t a1 = base_a + w;
             const std::uint32_t b0 = base_b + v;
             const std::uint32_t b1 = base_b + w;
-            emit_triangle(m, a0, b1, a1, source_node);
-            emit_triangle(m, a0, b0, b1, source_node);
+            // A left-handed helix is the mirror image, so its faces are
+            // wound the other way.
+            if (direction_sign > 0) {
+                emit_triangle(m, a0, b1, a1, source_node);
+                emit_triangle(m, a0, b0, b1, source_node);
+            } else {
+                emit_triangle(m, a0, a1, b1, source_node);
+                emit_triangle(m, a0, b1, b0, source_node);
+            }
         }
     }
 
@@ -1470,8 +1578,56 @@ MeshImportResult weld_mesh(FlatMesh raw, std::uint32_t source_node) {
     // weld, and the best-effort path below carries it directly. Restoring
     // the normals invariant here keeps downstream consumers (merge_mesh,
     // per-element analysis) positionally aligned on both paths.
+    //
+    // Points at exactly the same place become one first, in a single pass:
+    // the kernel's own merge compares every pair of points that are close.
+    struct SamePlace {
+        std::size_t operator()(const Vec3& v) const {
+            const std::hash<double> h{};   // + 0.0: -0 is the same place as 0
+            return (h(v.x + 0.0) * 31 + h(v.y + 0.0)) * 31 + h(v.z + 0.0);
+        }
+        bool operator()(const Vec3& a, const Vec3& b) const {
+            return a.x == b.x && a.y == b.y && a.z == b.z;
+        }
+    };
+    std::unordered_map<Vec3, std::uint32_t, SamePlace, SamePlace> index_of;
+    std::vector<Vec3> points;
+    std::vector<std::uint32_t> indices;
+    std::set<std::array<std::uint32_t, 3>> seen;
+    for (std::size_t i = 0; i + 2 < raw.indices.size(); i += 3) {
+        std::array<std::uint32_t, 3> corner;
+        for (int k = 0; k < 3; ++k) {
+            const Vec3 v = raw.vertices[raw.indices[i + k]];
+            const auto [at, added] = index_of.try_emplace(
+                v, static_cast<std::uint32_t>(points.size()));
+            if (added) points.push_back(v);
+            corner[k] = at->second;
+        }
+        // A triangle with two corners in one place covers nothing.
+        if (corner[0] == corner[1] || corner[1] == corner[2] ||
+            corner[2] == corner[0]) {
+            continue;
+        }
+        // A repeated one adds nothing, and the kernel takes the square of
+        // their number to sort them out. Two that face opposite ways are
+        // where two solids meet.
+        std::rotate(corner.begin(),
+                    std::min_element(corner.begin(), corner.end()), corner.end());
+        if (!seen.insert(corner).second) {
+            ++r.repeated;
+            continue;
+        }
+        indices.insert(indices.end(), corner.begin(), corner.end());
+    }
+    if (indices.empty()) {
+        r.error = "imported mesh has no triangle with an area";
+        return r;
+    }
+    raw.vertices = std::move(points);
+    raw.indices  = std::move(indices);
     raw.triangle_node.assign(raw.triangle_count(), source_node);
     raw.normals.assign(raw.vertices.size(), Vec3{0, 0, 0});
+    face_outward(raw);
 
     manifold::Manifold m(to_meshgl(raw));
     if (m.Status() != manifold::Manifold::Error::NoError) {
@@ -1483,169 +1639,27 @@ MeshImportResult weld_mesh(FlatMesh raw, std::uint32_t source_node) {
         return r;
     }
     r.mesh = from_meshgl(m.GetMeshGL64(), source_node);
+    if (r.mesh.indices.empty()) {
+        r.error = "nothing is left of the mesh once its points are joined";
+        return r;
+    }
     r.ok   = true;
     return r;
 }
 
-// ─── modifier helpers ────────────────────────────────────────────────
-
-namespace {
-
-// Pick any unit vector orthogonal to `axis_unit`. Used to build a
-// 2D basis in the plane perpendicular to a cylinder axis.
-Vec3 any_orthogonal_unit(const Vec3& axis_unit) {
-    // Pick the world-axis least aligned with `axis_unit`, then
-    // Gram-Schmidt against axis_unit.
-    Vec3 candidate = (std::abs(axis_unit.x) < 0.9) ? Vec3{1, 0, 0}
-                                                    : Vec3{0, 1, 0};
-    const double d = candidate.dot(axis_unit);
-    Vec3 orth { candidate.x - d * axis_unit.x,
-                candidate.y - d * axis_unit.y,
-                candidate.z - d * axis_unit.z };
-    return orth.normalized();
-}
-
-// Closed cylinder mesh between two points, `segments` sides around
-// the axis. CCW outward winding throughout. Used by fillet().
-FlatMesh make_cylinder(const Vec3& axis_start,
-                        const Vec3& axis_end,
-                        double radius,
-                        int segments,
-                        std::uint32_t source_node)
-{
-    FlatMesh m;
-    if (radius <= 0 || segments < 3) return m;
-    const Vec3 axis_vec = axis_end - axis_start;
-    const double axis_len = std::sqrt(axis_vec.length_sq());
-    if (axis_len < 1e-12) return m;
-    const Vec3 axis_unit = axis_vec * (1.0 / axis_len);
-    const Vec3 e1 = any_orthogonal_unit(axis_unit);
-    const Vec3 e2 = axis_unit.cross(e1);   // unit by construction
-
-    const auto N = static_cast<std::uint32_t>(segments);
-    m.vertices.reserve(2 * N + 2);
-    m.normals .reserve(2 * N + 2);
-    // Bottom ring [0..N-1].
-    for (std::uint32_t i = 0; i < N; ++i) {
-        const double t = (2.0 * kPi * i) / segments;
-        const double c = std::cos(t), s = std::sin(t);
-        const Vec3 r = e1 * (radius * c) + e2 * (radius * s);
-        m.vertices.push_back({ axis_start.x + r.x,
-                                 axis_start.y + r.y,
-                                 axis_start.z + r.z });
-        m.normals.push_back({ 0, 0, 0 });
-    }
-    // Top ring [N..2N-1].
-    for (std::uint32_t i = 0; i < N; ++i) {
-        const double t = (2.0 * kPi * i) / segments;
-        const double c = std::cos(t), s = std::sin(t);
-        const Vec3 r = e1 * (radius * c) + e2 * (radius * s);
-        m.vertices.push_back({ axis_end.x + r.x,
-                                 axis_end.y + r.y,
-                                 axis_end.z + r.z });
-        m.normals.push_back({ 0, 0, 0 });
-    }
-    // Center caps.
-    const auto bot_c = static_cast<std::uint32_t>(m.vertices.size());
-    m.vertices.push_back(axis_start);
-    m.normals .push_back({ -axis_unit.x, -axis_unit.y, -axis_unit.z });
-    const auto top_c = static_cast<std::uint32_t>(m.vertices.size());
-    m.vertices.push_back(axis_end);
-    m.normals .push_back({ axis_unit.x, axis_unit.y, axis_unit.z });
-
-    auto emit = [&](std::uint32_t a, std::uint32_t b, std::uint32_t c) {
-        m.indices.push_back(a);
-        m.indices.push_back(b);
-        m.indices.push_back(c);
-        m.triangle_node.push_back(source_node);
-    };
-    // Sides — N quads, each split into 2 triangles. CCW outward.
-    for (std::uint32_t i = 0; i < N; ++i) {
-        const auto j = (i + 1) % N;
-        const auto b0 = i;
-        const auto b1 = j;
-        const auto t0 = i + N;
-        const auto t1 = j + N;
-        emit(b0, b1, t1);
-        emit(b0, t1, t0);
-    }
-    // Bottom cap — fan from bot_c. Bottom faces -axis_unit, so wind
-    // such that the resulting normal is -axis_unit (CW from +axis).
-    for (std::uint32_t i = 0; i < N; ++i) {
-        const auto j = (i + 1) % N;
-        emit(bot_c, j, i);
-    }
-    // Top cap — fan from top_c, CCW from +axis_unit.
-    for (std::uint32_t i = 0; i < N; ++i) {
-        const auto j = (i + 1) % N;
-        emit(top_c, i + N, j + N);
-    }
-    return m;
-}
-
-// Closed parallelogram-prism mesh: cross-section is a parallelogram
-// with corners (edge_v0), (edge_v0 + side*t1), (edge_v0 + side*(t1+t2)),
-// (edge_v0 + side*t2). Sweep along edge_v0 → edge_v1.
-//
-// Used by fillet to build the "outer container" prism that's then
-// reduced by the cylinder cutter.
-FlatMesh make_parallelogram_prism(const Vec3& edge_v0, const Vec3& edge_v1,
-                                    const Vec3& t1, const Vec3& t2,
-                                    double side,
-                                    std::uint32_t source_node)
-{
-    FlatMesh m;
-    if (side <= 0) return m;
-
-    // 8 vertices: 4 in the v0 cross-section, 4 in the v1.
-    const Vec3 a0 = edge_v0;
-    const Vec3 a1 = edge_v0 + (t1 * side);
-    const Vec3 a2 = edge_v0 + (t1 * side) + (t2 * side);
-    const Vec3 a3 = edge_v0 + (t2 * side);
-    const Vec3 b0 = edge_v1;
-    const Vec3 b1 = edge_v1 + (t1 * side);
-    const Vec3 b2 = edge_v1 + (t1 * side) + (t2 * side);
-    const Vec3 b3 = edge_v1 + (t2 * side);
-
-    m.vertices = { a0, a1, a2, a3, b0, b1, b2, b3 };
-    m.normals.assign(8, { 0, 0, 0 });
-
-    // Determine orientation: cross-section CCW order from +edge_dir
-    // should give cross product parallel to +edge_dir. If not, swap
-    // a1↔a3 (and b1↔b3) effectively by reversing winding.
-    const Vec3 e_dir = edge_v1 - edge_v0;
-    const Vec3 cross_check = (a1 - a0).cross(a3 - a0);
-    const bool flip = (cross_check.dot(e_dir) < 0);
-
-    auto emit = [&](std::uint32_t a, std::uint32_t b, std::uint32_t c) {
-        if (flip) { m.indices.push_back(a); m.indices.push_back(c); m.indices.push_back(b); }
-        else      { m.indices.push_back(a); m.indices.push_back(b); m.indices.push_back(c); }
-        m.triangle_node.push_back(source_node);
-    };
-
-    // End cap at v0 (faces -e_dir): viewed from -e_dir, vertices in
-    // CCW order are a0 → a3 → a2 → a1.
-    emit(0, 3, 2);
-    emit(0, 2, 1);
-    // End cap at v1 (faces +e_dir): a4 → a5 → a6 → a7 in CCW from +e.
-    emit(4, 5, 6);
-    emit(4, 6, 7);
-    // Side a0-a1 ⇄ b0-b1 (face along t1 direction at "bottom").
-    emit(0, 1, 5);   emit(0, 5, 4);
-    // Side a1-a2 ⇄ b1-b2 (face along t2 direction at "right").
-    emit(1, 2, 6);   emit(1, 6, 5);
-    // Side a2-a3 ⇄ b2-b3 (face along -t1 at "top").
-    emit(2, 3, 7);   emit(2, 7, 6);
-    // Side a3-a0 ⇄ b3-b0 (face along -t2 at "left").
-    emit(3, 0, 4);   emit(3, 4, 7);
-    return m;
-}
-
-}  // namespace
-
 // ─── selector support (spec §13) ─────────────────────────────────────
 
 namespace {
+
+// Appends `b` to `a`.
+void merge_into(FlatMesh& a, const FlatMesh& b) {
+    const auto base = static_cast<std::uint32_t>(a.vertices.size());
+    a.vertices.insert(a.vertices.end(), b.vertices.begin(), b.vertices.end());
+    a.normals.insert(a.normals.end(), b.normals.begin(), b.normals.end());
+    for (const auto i : b.indices) a.indices.push_back(i + base);
+    a.triangle_node.insert(a.triangle_node.end(), b.triangle_node.begin(),
+                           b.triangle_node.end());
+}
 
 // Build the §13 edge-property bundle for one topology edge so a parsed
 // Selector can be evaluated against it. Direction is left un-normalised
@@ -1685,365 +1699,285 @@ std::vector<std::uint32_t> select_convex_edges(const FlatMesh& mesh,
 
 }  // namespace
 
-// ─── chamfer ─────────────────────────────────────────────────────────
+// ─── chamfer and fillet ──────────────────────────────────────────────
 //
-// For each convex edge of `input`, construct a triangular prism
-// representing the material to remove (cross-section: right triangle
-// at the edge with legs of length `width` along each face's in-plane
-// perpendicular to the edge). Union all prisms, subtract from input.
-//
-// Manifold's CSG handles miter patches at corners automatically: at
-// a 3-edge cube corner the three prisms overlap, their union is a
-// corner wedge, and the subtraction leaves a triangular miter patch.
+// Both subtract a cutter along each selected edge of a convex solid. A
+// cutter runs the whole length of the solid, not only of its edge: the
+// solid is convex, so the part of the cutter beyond the ends of the edge
+// that is not outside the solid is what a corner of any angle has to lose.
 
 namespace {
 
-// Compute the "in-face perpendicular to edge" tangent for a triangle
-// adjacent to the edge. The result is a UNIT vector pointing AWAY
-// from the edge into the face (toward the triangle's third vertex).
-//
-// `edge_in_ccw_order`: true iff the triangle's CCW vertex order has
-// the edge running v0→v1 (canonical). For the "reverse" face the
-// tangent points the other way.
-Vec3 in_face_tangent(Vec3 normal, Vec3 edge_dir_canonical,
-                       bool edge_in_ccw_order)
-{
-    // Tangent = n × edge_unit (when edge runs in CCW order of this face)
-    //         or n × (-edge_unit)  (when reversed)
-    const Vec3 e_unit = edge_dir_canonical.normalized();
-    const Vec3 e = edge_in_ccw_order ? e_unit
-                                       : Vec3{-e_unit.x, -e_unit.y, -e_unit.z};
-    return normal.cross(e);    // unit by construction (|n|=|e|=1, perpendicular)
-}
+struct Bevel {
+    const char* element;   // "fillet" or "chamfer"
+    const char* attr;
+    double      size;
+    int         segments;  // sides of a full circle; 0 cuts flat
+};
 
-// Build a triangular prism for one chamfer edge. Cross-section
-// (perpendicular to edge): right triangle with corner ON the edge,
-// legs of length `width` along t1 (into face 1) and t2 (into face 2).
-// Sweep that triangle from v0 to v1 along the edge. 6 vertices,
-// 8 triangles (2 caps + 3 quad sides each split into 2 tris).
-FlatMesh build_chamfer_prism(const FlatMesh& mesh,
-                              const EdgeInfo& info,
-                              const Vec3& t1, const Vec3& t2,
-                              double width,
-                              std::uint32_t source_node)
-{
-    const auto& v0 = mesh.vertices[info.key.v0];
-    const auto& v1 = mesh.vertices[info.key.v1];
-
-    // Six prism vertices, ordered so sides are easy to triangulate:
-    //   [0] v0 — corner of cross-section at v0
-    //   [1] v0 + width * t1
-    //   [2] v0 + width * t2
-    //   [3] v1
-    //   [4] v1 + width * t1
-    //   [5] v1 + width * t2
-    FlatMesh prism;
-    prism.vertices.reserve(6);
-    prism.normals.reserve(6);
-    prism.vertices.push_back(v0);
-    prism.vertices.push_back({ v0.x + width * t1.x,
-                                 v0.y + width * t1.y,
-                                 v0.z + width * t1.z });
-    prism.vertices.push_back({ v0.x + width * t2.x,
-                                 v0.y + width * t2.y,
-                                 v0.z + width * t2.z });
-    prism.vertices.push_back(v1);
-    prism.vertices.push_back({ v1.x + width * t1.x,
-                                 v1.y + width * t1.y,
-                                 v1.z + width * t1.z });
-    prism.vertices.push_back({ v1.x + width * t2.x,
-                                 v1.y + width * t2.y,
-                                 v1.z + width * t2.z });
-    for (int k = 0; k < 6; ++k) prism.normals.push_back({0, 0, 0});
-
-    auto emit = [&](std::uint32_t a, std::uint32_t b, std::uint32_t c) {
-        prism.indices.push_back(a);
-        prism.indices.push_back(b);
-        prism.indices.push_back(c);
-        prism.triangle_node.push_back(source_node);
+// The pieces of `mesh` that share no vertex.
+std::vector<FlatMesh> pieces_of(const FlatMesh& mesh) {
+    std::vector<std::uint32_t> root(mesh.vertices.size());
+    std::iota(root.begin(), root.end(), 0u);
+    auto find = [&](std::uint32_t v) {
+        while (root[v] != v) v = root[v] = root[root[v]];
+        return v;
     };
-
-    // The prism's outward orientation is set by the cross-section's
-    // CCW order viewed from +edge_dir. With (0, 1, 2) as the cross-
-    // section vertices, edge direction e = v1 - v0, we want CCW from
-    // +e direction.
-    //
-    // Cross product (1-0) × (2-0) should be parallel to +e if CCW.
-    // If anti-parallel, swap (1) and (2).
-    const Vec3 e_dir = v1 - v0;
-    const Vec3 c01 = prism.vertices[1] - prism.vertices[0];
-    const Vec3 c02 = prism.vertices[2] - prism.vertices[0];
-    const double sign = c01.cross(c02).dot(e_dir);
-    const bool flip = (sign < 0);
-    auto idx1 = flip ? 2u : 1u;
-    auto idx2 = flip ? 1u : 2u;
-    auto idx4 = flip ? 5u : 4u;
-    auto idx5 = flip ? 4u : 5u;
-
-    // End cap at v0 (faces -e direction) — CW from +e == CCW from -e.
-    emit(0, idx2, idx1);
-    // End cap at v1 (faces +e direction) — CCW from +e.
-    emit(3, idx4, idx5);
-    // Side 1: 0-idx1 (along v0_face1) edge ⇄ 3-idx4 (along v1_face1).
-    emit(0, idx1, idx4);   emit(0, idx4, 3);
-    // Side 2: idx1-idx2 (the bevel face) ⇄ idx4-idx5.
-    emit(idx1, idx2, idx5);  emit(idx1, idx5, idx4);
-    // Side 3: idx2-0 (along v0_face2) ⇄ idx5-3 (along v1_face2).
-    emit(idx2, 0, 3);   emit(idx2, 3, idx5);
-
-    return prism;
+    for (std::size_t i = 0; i + 2 < mesh.indices.size(); i += 3) {
+        root[find(mesh.indices[i + 1])] = find(mesh.indices[i]);
+        root[find(mesh.indices[i + 2])] = find(mesh.indices[i]);
+    }
+    const auto none = std::numeric_limits<std::uint32_t>::max();
+    std::vector<std::uint32_t> piece(mesh.vertices.size(), none), index(mesh.vertices.size());
+    std::vector<FlatMesh> out;
+    for (std::uint32_t v = 0; v < mesh.vertices.size(); ++v) {
+        const auto r = find(v);
+        if (piece[r] == none) {
+            piece[r] = static_cast<std::uint32_t>(out.size());
+            out.emplace_back();
+        }
+        auto& m = out[piece[r]];
+        index[v] = static_cast<std::uint32_t>(m.vertices.size());
+        m.vertices.push_back(mesh.vertices[v]);
+        m.normals.push_back(v < mesh.normals.size() ? mesh.normals[v] : Vec3{0, 0, 0});
+    }
+    for (std::size_t t = 0; t * 3 + 2 < mesh.indices.size(); ++t) {
+        auto& m = out[piece[find(mesh.indices[t * 3])]];
+        for (int k = 0; k < 3; ++k) m.indices.push_back(index[mesh.indices[t * 3 + k]]);
+        m.triangle_node.push_back(t < mesh.triangle_node.size() ? mesh.triangle_node[t] : 0u);
+    }
+    return out;
 }
 
-}  // namespace
+// What the bevel removes along the edge from `a` to `b`, between the faces
+// with outward normals `n1` and `n2`: `t1` and `t2` point from the edge
+// into those faces, and the cut meets each face `reach` from the edge. The
+// cutter starts and ends `beyond` past the edge.
+FlatMesh edge_cutter(const Vec3& a, const Vec3& b,
+                     const Vec3& n1, const Vec3& n2,
+                     const Vec3& t1, const Vec3& t2,
+                     double reach, double beyond, const Bevel& bevel,
+                     std::uint32_t source_node) {
+    // The section across the edge, from the edge: a point outside both
+    // faces, then the cut from face 1 to face 2.
+    std::vector<Vec3> section{ (n1 + n2) * bevel.size, t1 * reach };
+    if (bevel.segments > 0) {
+        const double turn = std::acos(std::clamp(n1.dot(n2), -1.0, 1.0));
+        const int steps = std::max(1, static_cast<int>(
+            std::ceil(bevel.segments * turn / (2 * kPi) - 1e-9)));
+        const Vec3 centre = t1 * reach - n1 * bevel.size;
+        for (int i = 1; i < steps; ++i) {
+            const double s = turn * i / steps;
+            section.push_back(centre + (n1 * std::sin(turn - s) + n2 * std::sin(s)) *
+                                           (bevel.size / std::sin(turn)));
+        }
+    }
+    section.push_back(t2 * reach);
 
-ModifierResult chamfer(const FlatMesh& input,
-                        double width,
-                        const Selector& sel,
-                        std::uint32_t source_node)
-{
+    const Vec3 along = (b - a).normalized();
+    if ((section[1] - section[0]).cross(section.back() - section[0]).dot(along) < 0)
+        std::reverse(section.begin() + 1, section.end());
+
+    FlatMesh m;
+    const auto count = static_cast<std::uint32_t>(section.size());
+    for (const Vec3& end : { a - along * beyond, b + along * beyond })
+        for (const Vec3& p : section) m.vertices.push_back(end + p);
+    m.normals.assign(m.vertices.size(), {0, 0, 0});
+    auto emit = [&](std::uint32_t i, std::uint32_t j, std::uint32_t k) {
+        m.indices.insert(m.indices.end(), { i, j, k });
+        m.triangle_node.push_back(source_node);
+    };
+    for (std::uint32_t i = 0; i < count; ++i) {
+        const std::uint32_t j = (i + 1) % count;
+        emit(i, j, j + count);
+        emit(i, j + count, i + count);
+        if (i == 0 || j == 0) continue;
+        emit(0, j, i);                       // the ends fan out from the
+        emit(count, count + i, count + j);   // outside point, which sees all
+    }
+    return m;
+}
+
+// True when, on every face, the strips cut along its edges leave each side
+// of the face some length, or exactly none. `strip` is the width cut along
+// each edge of `topo`; `slack` is the length that counts as none.
+bool strips_fit(const FlatMesh& mesh, const EdgeTopology& topo,
+                const std::vector<double>& strip, double slack) {
+    const std::size_t tris = mesh.triangle_count();
+    std::vector<std::uint32_t> face(tris);
+    std::iota(face.begin(), face.end(), 0u);
+    auto find = [&](std::uint32_t t) {
+        while (face[t] != t) t = face[t] = face[face[t]];
+        return t;
+    };
+    for (const auto& e : topo.edges)
+        if (e.classification == EdgeClass::Flat && e.triangles.size() == 2)
+            face[find(e.triangles[1])] = find(e.triangles[0]);
+
+    struct Side { std::uint32_t face, from, to, tri; double strip; };
+    std::vector<Side> sides;
+    for (std::uint32_t t = 0; t < tris; ++t) {
+        for (int k = 0; k < 3; ++k) {
+            const auto e = topo.triangle_edges[t][k];
+            if (e < 0 || topo.edges[e].classification == EdgeClass::Flat) continue;
+            sides.push_back({ find(t), mesh.indices[t * 3 + k],
+                              mesh.indices[t * 3 + (k + 1) % 3], t, strip[e] });
+        }
+    }
+    std::sort(sides.begin(), sides.end(), [](const Side& x, const Side& y) {
+        return std::tie(x.face, x.from) < std::tie(y.face, y.from);
+    });
+
+    struct Line { double dx, dy, wx, wy, k, strip; };   // w . p = k, w inwards
+    std::vector<Line> lines;
+    for (std::size_t begin = 0, end = 0; begin < sides.size(); begin = end) {
+        while (end < sides.size() && sides[end].face == sides[begin].face) ++end;
+        const auto first = sides.begin() + begin, last = sides.begin() + end;
+        if (std::none_of(first, last, [](const Side& s) { return s.strip > 0; })) continue;
+
+        // The face in its own plane, walked once round.
+        const Vec3 n = triangle_normal(mesh, first->tri);
+        const Vec3 origin = mesh.vertices[first->from];
+        const Vec3 e1 = (mesh.vertices[first->to] - origin).normalized();
+        const Vec3 e2 = n.cross(e1);
+        lines.clear();
+        auto side = first;
+        for (std::size_t walked = 0; walked < end - begin; ++walked) {
+            const Vec3 p = mesh.vertices[side->from] - origin;
+            const Vec3 d = (mesh.vertices[side->to] - mesh.vertices[side->from]).normalized();
+            Line l{ d.dot(e1), d.dot(e2), -d.dot(e2), d.dot(e1), 0, side->strip };
+            l.k = l.wx * p.dot(e1) + l.wy * p.dot(e2);
+            // Edges in one line are one side, cut by the widest strip.
+            if (!lines.empty() && std::abs(lines.back().dx * l.dy - lines.back().dy * l.dx) < 1e-9)
+                lines.back().strip = std::max(lines.back().strip, l.strip);
+            else
+                lines.push_back(l);
+            const auto next = std::lower_bound(first, last, side->to,
+                [](const Side& s, std::uint32_t v) { return s.from < v; });
+            if (next == last || next->from != side->to) { lines.clear(); break; }
+            side = next;
+        }
+        if (lines.size() > 3 &&
+            std::abs(lines.back().dx * lines[0].dy - lines.back().dy * lines[0].dx) < 1e-9) {
+            lines[0].strip = std::max(lines[0].strip, lines.back().strip);
+            lines.pop_back();
+        }
+        if (side != first || lines.size() < 3) continue;   // not one outline
+
+        auto corner = [&](std::size_t i) {   // where side i starts once cut
+            const Line& p = lines[(i + lines.size() - 1) % lines.size()];
+            const Line& q = lines[i % lines.size()];
+            const double det = p.wx * q.wy - p.wy * q.wx;
+            const double pk = p.k + p.strip, qk = q.k + q.strip;
+            return std::pair{ (pk * q.wy - qk * p.wy) / det, (p.wx * qk - q.wx * pk) / det };
+        };
+        for (std::size_t i = 0; i < lines.size(); ++i) {
+            const auto [x0, y0] = corner(i);
+            const auto [x1, y1] = corner(i + 1);
+            if ((x1 - x0) * lines[i].dx + (y1 - y0) * lines[i].dy < -slack) return false;
+        }
+    }
+    return true;
+}
+
+ModifierResult bevel_edges(const FlatMesh& input, const Selector& sel,
+                           const Bevel& bevel, std::uint32_t source_node) {
+    const std::string name = bevel.element;
     ModifierResult r;
-    if (input.vertices.empty() || input.indices.empty()) {
-        r.ok = true; r.mesh = input; return r;
-    }
-    if (width < 0) {
-        r.error = "chamfer: negative distance is not supported";
+    if (bevel.size < 0) {
+        r.error = name + ": negative " + bevel.attr + " is not supported";
         return r;
     }
-    // Sub-machine-epsilon widths (e.g. `width = a - b` where a and b
-    // are nominally equal but differ by a ULP) would otherwise produce
-    // degenerate cutter prisms that Manifold either rejects or
-    // consumes incorrectly. Treat them as a no-op.
-    if (width < 1e-9) {
+    // A size that is zero but for rounding changes nothing.
+    if (input.indices.empty() || bevel.size < 1e-9) {
         r.ok = true; r.mesh = input; return r;
     }
 
-    auto topo = build_edge_topology(input);
+    bool fits = true;
+    std::uint32_t convex_total = 0, selected_total = 0;
+    for (const FlatMesh& piece : pieces_of(input)) {
+        const auto topo = build_edge_topology(piece);
+        std::uint32_t convex = 0;
+        const auto selected = select_convex_edges(piece, topo, sel, convex);
+        convex_total += convex;
+        selected_total += static_cast<std::uint32_t>(selected.size());
+        if (selected.empty()) { merge_into(r.mesh, piece); continue; }
 
-    // Convex edges passing the §13 selector (default `all`).
-    std::uint32_t convex_total = 0;
-    auto selected = select_convex_edges(input, topo, sel, convex_total);
-    if (selected.empty()) {
-        // Nothing to chamfer — return input unchanged. Distinguish a
-        // mesh with no convex edges (silent) from a selector that
-        // excluded every convex edge (loud zero-match warning, §13.5).
-        r.ok = true; r.mesh = input;
-        if (!sel.is_all() && convex_total > 0)
-            r.warning = "chamfer: select matched no edges; "
-                        "mesh left unchanged";
+        const auto check = check_bevel(piece, topo, selected);
+        if (!check.ok) {
+            r.error = name + ": " + check.reason;
+            return r;
+        }
+
+        Vec3 lo = piece.vertices.front(), hi = lo;
+        for (const auto& v : piece.vertices) {
+            lo = { std::min(lo.x, v.x), std::min(lo.y, v.y), std::min(lo.z, v.z) };
+            hi = { std::max(hi.x, v.x), std::max(hi.y, v.y), std::max(hi.z, v.z) };
+        }
+        const double extent = (hi - lo).length();
+
+        std::vector<FlatMesh> cutters;
+        std::vector<double> strip(topo.edges.size(), 0.0);
+        for (const auto e : selected) {
+            const auto& info = topo.edges[e];
+            const bool forward = triangle_traverses_edge_forward(
+                piece, info.triangles[0], info.key.v0, info.key.v1);
+            const Vec3 n1 = triangle_normal(piece, info.triangles[forward ? 0 : 1]);
+            const Vec3 n2 = triangle_normal(piece, info.triangles[forward ? 1 : 0]);
+            const Vec3 a = piece.vertices[info.key.v0];
+            const Vec3 b = piece.vertices[info.key.v1];
+            const Vec3 along = (b - a).normalized();
+            const Vec3 t1 = n1.cross(along);
+            const Vec3 t2 = along.cross(n2);
+            // A round of radius r touches each face r / tan(half the
+            // angle between the faces) from the edge.
+            const double cos_t = std::clamp(t1.dot(t2), -1.0, 1.0);
+            const double sin_t = std::sqrt(1 - cos_t * cos_t);
+            if (sin_t < 1e-9) continue;
+            strip[e] = bevel.segments > 0 ? bevel.size * (1 + cos_t) / sin_t : bevel.size;
+            cutters.push_back(edge_cutter(a, b, n1, n2, t1, t2, strip[e], extent,
+                                          bevel, source_node));
+        }
+        if (cutters.empty()) { merge_into(r.mesh, piece); continue; }
+        fits = fits && strips_fit(piece, topo, strip, 1e-7 * extent);
+
+        cutters.insert(cutters.begin(), piece);
+        auto cut = boolean_combine(cutters, BoolOp::Difference, source_node);
+        if (!cut.ok) {
+            r.error = name + ": " + cut.error;
+            return r;
+        }
+        merge_into(r.mesh, cut.mesh);
+    }
+
+    const std::string given = name + ": `" + bevel.attr + "=\"" +
+                              format_double_canonical(bevel.size, 6) + "\"`";
+    if (r.mesh.vertices.empty()) {
+        r.mesh = {};
+        r.error = given + " is too large for this shape: nothing is left of it";
         return r;
     }
-
-    auto check = tier1_check(input, topo, selected);
-    if (!check.ok) {
-        r.error = "chamfer Tier 1 predicate: " + check.reason;
-        return r;
-    }
-
-    // Build a cutter prism per selected edge.
-    std::vector<FlatMesh> cutters;
-    cutters.reserve(selected.size());
-    for (auto eidx : selected) {
-        const auto& info = topo.edges[eidx];
-        // Identify which adjacent triangle has CCW edge as v0→v1.
-        const auto t_a = info.triangles[0];
-        const auto t_b = info.triangles[1];
-        const bool a_forward = triangle_traverses_edge_forward(
-            input, t_a, info.key.v0, info.key.v1);
-        const auto t1 = a_forward ? t_a : t_b;
-        const auto t2 = a_forward ? t_b : t_a;
-        const Vec3 n1 = triangle_normal(input, t1);
-        const Vec3 n2 = triangle_normal(input, t2);
-        const Vec3 edge_dir =
-            input.vertices[info.key.v1] - input.vertices[info.key.v0];
-        const Vec3 tan1 = in_face_tangent(n1, edge_dir, /*forward=*/true);
-        const Vec3 tan2 = in_face_tangent(n2, edge_dir, /*forward=*/false);
-        cutters.push_back(build_chamfer_prism(input, info, tan1, tan2,
-                                                width, source_node));
-    }
-
-    // Union all cutters, then subtract from input.
-    auto cutter_union =
-        boolean_combine(cutters, BoolOp::Union, source_node);
-    if (!cutter_union.ok) {
-        r.error = "chamfer cutter union: " + cutter_union.error;
-        return r;
-    }
-    auto subbed = boolean_combine({ input, cutter_union.mesh },
-                                    BoolOp::Difference, source_node);
-    if (!subbed.ok) {
-        r.error = "chamfer subtract: " + subbed.error;
-        return r;
-    }
-
-    // Sanity: the subtract should leave most of the input behind. An
-    // empty result with a non-empty input means the cutter consumed
-    // everything — typically because `width` is too large for the
-    // geometry. Manifold treats empty as a legitimate boolean outcome
-    // (so boolean_combine returns ok), but for chamfer it's never what
-    // the user wanted; surface it as an error.
-    if (subbed.mesh.vertices.empty()) {
-        r.error = "chamfer: result is empty (distance="
-                + std::to_string(width)
-                + " too large for the input geometry)";
-        return r;
-    }
-
-    r.mesh = std::move(subbed.mesh);
+    if (selected_total == 0 && !sel.is_all() && convex_total > 0)
+        r.warning = name + ": select matched no edges, so nothing is worked on";
+    if (!fits)
+        r.warning = given + " is too large for this shape: on one of its faces the"
+                    " cuts meet or reach past the face; give a smaller one";
     r.ok = true;
     return r;
 }
 
-// ─── fillet ──────────────────────────────────────────────────────────
-
-namespace {
-
-// Build a fillet "cutter" for a single convex edge: the parallelogram
-// prism MINUS the inscribed cylinder. The cylinder is tangent to both
-// adjacent faces, axis parallel to the edge.
-FlatMesh build_fillet_cutter(const FlatMesh& input,
-                              const EdgeInfo& info,
-                              const Vec3& t1, const Vec3& t2,
-                              double radius,
-                              int segments,
-                              std::uint32_t source_node)
-{
-    const Vec3 v0 = input.vertices[info.key.v0];
-    const Vec3 v1 = input.vertices[info.key.v1];
-
-    // Interior angle θ between t1 and t2 (both are unit, perpendicular
-    // to edge, pointing into their faces). cos(θ) = t1 · t2.
-    const double cos_t = std::clamp(t1.dot(t2), -1.0, 1.0);
-    const double theta = std::acos(cos_t);
-    const double sin_t = std::sin(theta);
-
-    // Cylinder offset from the edge along the bisector:
-    //   center = v + (radius / sin θ) · (t1 + t2)
-    // (See header note: this places the cylinder tangent to both faces
-    // at distance radius/tan(θ/2) from the edge along each face.)
-    if (sin_t < 1e-9) return {};   // degenerate (t1 ≈ ±t2); skip
-    const double cyl_offset_scale = radius / sin_t;
-    const Vec3 cyl_offset = (t1 + t2) * cyl_offset_scale;
-
-    // Parallelogram side length: tangent point is at distance
-    // radius / tan(θ/2) from the edge along each face. Use the
-    // half-angle identity tan(θ/2) = sin θ / (1 + cos θ).
-    const double tan_half = sin_t / (1.0 + cos_t);
-    if (tan_half < 1e-9) return {};   // θ ≈ 0 (degenerate sliver); skip
-    const double side = radius / tan_half;
-
-    // Pad the prism in the -t1 / -t2 directions so the original mesh
-    // vertices at v0 and v1 are STRICTLY in the cutter's interior
-    // (see flat_modifier_tolerances.hpp::kFilletPrismPad for why).
-    const Vec3 v0_pad = v0 - (t1 * kFilletPrismPad) - (t2 * kFilletPrismPad);
-    const Vec3 v1_pad = v1 - (t1 * kFilletPrismPad) - (t2 * kFilletPrismPad);
-    auto prism = make_parallelogram_prism(v0_pad, v1_pad, t1, t2,
-                                            side + kFilletPrismPad, source_node);
-    auto cyl   = make_cylinder(v0 + cyl_offset, v1 + cyl_offset,
-                                 radius, segments, source_node);
-    if (prism.vertices.empty() || cyl.vertices.empty()) return {};
-
-    // Cutter = prism - cylinder. Manifold computes the difference;
-    // empty result is unexpected here (would mean cyl ⊇ prism) but
-    // handled defensively.
-    auto diff = boolean_combine({ prism, cyl }, BoolOp::Difference, source_node);
-    if (!diff.ok) return {};
-    return diff.mesh;
-}
-
 }  // namespace
 
-ModifierResult fillet(const FlatMesh& input,
-                       double radius,
-                       const Selector& sel,
-                       std::uint32_t source_node)
-{
-    ModifierResult r;
-    if (input.vertices.empty() || input.indices.empty()) {
-        r.ok = true; r.mesh = input; return r;
-    }
-    if (radius < 0) {
-        r.error = "fillet: negative radius is not supported";
-        return r;
-    }
-    // Sub-machine-epsilon radii are a no-op (same rationale as
-    // chamfer above — parametric widths from `a - b` can differ from
-    // zero only by a ULP and produce degenerate cylinder cutters).
-    if (radius < 1e-9) {
-        r.ok = true; r.mesh = input; return r;
-    }
-
-    auto topo = build_edge_topology(input);
-
-    // Convex edges passing the §13 selector (default `all`).
-    std::uint32_t convex_total = 0;
-    auto selected = select_convex_edges(input, topo, sel, convex_total);
-    if (selected.empty()) {
-        r.ok = true; r.mesh = input;
-        if (!sel.is_all() && convex_total > 0)
-            r.warning = "fillet: select matched no edges; "
-                        "mesh left unchanged";
-        return r;
-    }
-
-    auto check = tier1_check(input, topo, selected);
-    if (!check.ok) {
-        r.error = "fillet Tier 1 predicate: " + check.reason;
-        return r;
-    }
-
-    std::vector<FlatMesh> cutters;
-    cutters.reserve(selected.size());
-    for (auto eidx : selected) {
-        const auto& info = topo.edges[eidx];
-        const auto t_a = info.triangles[0];
-        const auto t_b = info.triangles[1];
-        const bool a_forward = triangle_traverses_edge_forward(
-            input, t_a, info.key.v0, info.key.v1);
-        const auto t1 = a_forward ? t_a : t_b;
-        const auto t2 = a_forward ? t_b : t_a;
-        const Vec3 n1 = triangle_normal(input, t1);
-        const Vec3 n2 = triangle_normal(input, t2);
-        const Vec3 edge_dir =
-            input.vertices[info.key.v1] - input.vertices[info.key.v0];
-
-        // Same `in_face_tangent` formula as chamfer (declared in
-        // chamfer's anon namespace just above; reuse).
-        const Vec3 e_unit = edge_dir.normalized();
-        const Vec3 tan1 = n1.cross(e_unit);                    // forward face
-        const Vec3 tan2 = n2.cross({-e_unit.x, -e_unit.y, -e_unit.z});
-        auto cutter = build_fillet_cutter(input, info, tan1, tan2,
-                                            radius, kFilletCylinderSegments,
-                                            source_node);
-        if (!cutter.vertices.empty()) cutters.push_back(std::move(cutter));
-    }
-    if (cutters.empty()) {
-        r.error = "fillet: every edge produced a degenerate cutter";
-        return r;
-    }
-
-    auto cutter_union =
-        boolean_combine(cutters, BoolOp::Union, source_node);
-    if (!cutter_union.ok) {
-        r.error = "fillet cutter union: " + cutter_union.error;
-        return r;
-    }
-    auto subbed = boolean_combine({ input, cutter_union.mesh },
-                                    BoolOp::Difference, source_node);
-    if (!subbed.ok) {
-        r.error = "fillet subtract: " + subbed.error;
-        return r;
-    }
-    if (subbed.mesh.vertices.empty()) {
-        r.error = "fillet: result is empty (radius="
-                + std::to_string(radius)
-                + " too large for the input geometry)";
-        return r;
-    }
-
-    r.mesh = std::move(subbed.mesh);
-    r.ok = true;
-    return r;
+ModifierResult chamfer(const FlatMesh& input, double width, const Selector& sel,
+                       std::uint32_t source_node) {
+    return bevel_edges(input, sel, { "chamfer", "distance", width, 0 }, source_node);
 }
+
+ModifierResult fillet(const FlatMesh& input, double radius, const Selector& sel,
+                      int segments, std::uint32_t source_node) {
+    return bevel_edges(input, sel, { "fillet", "radius", radius, segments }, source_node);
+}
+
 
 // ─── shell ────────────────────────────────────────────────────────────
 //
@@ -2096,21 +2030,34 @@ ModifierResult shell_extrude(const Polygon2D& profile,
         return r;
     }
     if (!is_convex(profile)) {
-        r.error = "shell: Tier 1 requires a convex profile";
+        r.error = "shell: the profile must be convex";
         return r;
     }
 
-    // Clipper2 inward offset (positive thickness → negative offset).
-    Clipper2Lib::PathsD subject = { polygon_to_clipper(profile) };
+    // The offset library works in whole numbers. Give it the profile about
+    // its middle and 2 across, to eight decimals, so that the wall is exact
+    // at any size and in any units.
+    Vec2 lo = profile.points.front(), hi = lo;
+    for (const auto& p : profile.points) {
+        lo = { std::min(lo.x, p.x), std::min(lo.y, p.y) };
+        hi = { std::max(hi.x, p.x), std::max(hi.y, p.y) };
+    }
+    const Vec2 middle = (lo + hi) * 0.5;
+    const double unit = std::max(hi.x - lo.x, hi.y - lo.y) * 0.5;
+    Polygon2D scaled = profile;
+    for (auto& p : scaled.points) p = (p - middle) * (1 / unit);
     auto offset_paths = Clipper2Lib::InflatePaths(
-        subject, -thickness,
+        { polygon_to_clipper(scaled) }, -thickness / unit,
         Clipper2Lib::JoinType::Miter,
-        Clipper2Lib::EndType::Polygon);
+        Clipper2Lib::EndType::Polygon, /*miter_limit=*/2.0, /*precision=*/8);
     auto inner_profile = clipper_to_polygon(offset_paths);
+    if (inner_profile) {
+        for (auto& p : inner_profile->points) p = p * unit + middle;
+    }
     if (!inner_profile) {
         r.error = "shell: thickness "
-                + std::to_string(thickness)
-                + " too large for the profile (offset collapsed)";
+                + format_double_canonical(thickness, 6)
+                + " too large for the profile";
         return r;
     }
 
@@ -2131,9 +2078,10 @@ ModifierResult shell_extrude(const Polygon2D& profile,
     const double inner_z_min = open_start ? -kShellCapPad : thickness;
     const double inner_z_max = open_end   ? (height + kShellCapPad)
                                             : (height - thickness);
-    if (inner_z_max - inner_z_min <= 0) {
+    // The hollow, without the pads that reach through an open end.
+    if ((open_start ? 0 : thickness) + (open_end ? 0 : thickness) >= height) {
         r.error = "shell: thickness "
-                + std::to_string(thickness)
+                + format_double_canonical(thickness, 6)
                 + " too large for the height";
         return r;
     }
@@ -2171,27 +2119,23 @@ BoolResult boolean_combine(const std::vector<FlatMesh>& inputs,
     if (inputs.size() == 1) { r.mesh = inputs[0]; r.ok = true; return r; }
 
     try {
-        manifold::Manifold acc(to_meshgl(inputs[0]));
-        if (acc.Status() != manifold::Manifold::Error::NoError) {
-            r.error = std::string("boolean input 0: ") +
-                       status_to_string(acc.Status());
-            return r;
-        }
-
-        const auto m_op = to_manifold_op(op);
-        for (std::size_t i = 1; i < inputs.size(); ++i) {
-            manifold::Manifold rhs(to_meshgl(inputs[i]));
-            if (rhs.Status() != manifold::Manifold::Error::NoError) {
+        std::vector<manifold::Manifold> solids;
+        solids.reserve(inputs.size());
+        for (std::size_t i = 0; i < inputs.size(); ++i) {
+            solids.emplace_back(to_meshgl(inputs[i]));
+            if (solids.back().Status() != manifold::Manifold::Error::NoError) {
                 r.error = std::string("boolean input ") + std::to_string(i) +
-                          ": " + status_to_string(rhs.Status());
+                          ": " + status_to_string(solids.back().Status());
                 return r;
             }
-            acc = acc.Boolean(rhs, m_op);
-            if (acc.Status() != manifold::Manifold::Error::NoError) {
-                r.error = std::string("boolean step ") + std::to_string(i) +
-                          ": " + status_to_string(acc.Status());
-                return r;
-            }
+        }
+        // All at once: the kernel then joins small solids first, where one
+        // at a time every step would go through the growing result again.
+        const auto acc =
+            manifold::Manifold::BatchBoolean(solids, to_manifold_op(op));
+        if (acc.Status() != manifold::Manifold::Error::NoError) {
+            r.error = std::string("boolean: ") + status_to_string(acc.Status());
+            return r;
         }
 
         if (acc.IsEmpty()) {
@@ -2208,6 +2152,46 @@ BoolResult boolean_combine(const std::vector<FlatMesh>& inputs,
 }
 
 // ─── hull_combine ────────────────────────────────────────────────────
+
+namespace {
+
+// The largest coordinate of `points`, either way.
+double extent(const std::vector<Vec3>& points) {
+    double size = 0;
+    for (const auto& p : points) {
+        size = std::max({ size, std::abs(p.x), std::abs(p.y), std::abs(p.z) });
+    }
+    return size;
+}
+
+// How far `points` reach across the plane they lie nearest to: 0 for
+// points in one plane or on one line.
+double thickness(const std::vector<Vec3>& points) {
+    if (points.empty()) return 0;
+    const auto furthest = [&](auto&& distance) {
+        return *std::max_element(points.begin(), points.end(),
+            [&](const Vec3& a, const Vec3& b) {
+                return distance(a) < distance(b);
+            });
+    };
+    const Vec3 a = points.front();
+    const Vec3 b = furthest([&](const Vec3& p) { return (p - a).length_sq(); });
+    const Vec3 c = furthest([&](const Vec3& p) {
+        return (p - a).cross(b - a).length_sq();
+    });
+    const Vec3 normal = (b - a).cross(c - a);
+    const double length = normal.length();
+    if (length == 0) return 0;
+    double low = 0, high = 0;
+    for (const auto& p : points) {
+        const double d = (p - a).dot(normal) / length;
+        low = std::min(low, d);
+        high = std::max(high, d);
+    }
+    return high - low;
+}
+
+}  // namespace
 
 BoolResult hull_combine(const std::vector<FlatMesh>& inputs,
                          std::uint32_t source_node)
@@ -2232,6 +2216,18 @@ BoolResult hull_combine(const std::vector<FlatMesh>& inputs,
             ms.push_back(std::move(m));
         }
 
+        // The kernel reads freed memory when every point is in one plane.
+        std::vector<Vec3> points;
+        for (const auto& input : inputs) {
+            points.insert(points.end(), input.vertices.begin(),
+                          input.vertices.end());
+        }
+        if (thickness(points) <= 1e-5 * extent(points)) {
+            r.error = "hull: the shapes in it are flat, so there is no solid"
+                      " to wrap; give them a height";
+            return r;
+        }
+
         manifold::Manifold acc =
             (ms.size() == 1)
                 ? ms[0].Hull()
@@ -2250,6 +2246,7 @@ BoolResult hull_combine(const std::vector<FlatMesh>& inputs,
             return r;
         }
         r.mesh = from_meshgl(acc.GetMeshGL64(), source_node);
+        r.mesh.triangle_node.assign(r.mesh.indices.size() / 3, source_node);
         r.ok = true;
     } catch (const std::exception& e) {
         r.error = std::string("hull exception: ") + e.what();

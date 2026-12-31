@@ -65,12 +65,10 @@ bool triangle_traverses_edge_forward(const FlatMesh& mesh,
 // Build the topology of `mesh`. O(T) where T = triangle count.
 EdgeTopology build_edge_topology(const FlatMesh& mesh);
 
-// ─── Tier 1 predicate (slice C2) ──────────────────────────────────────
+// ─── Edges that can be beveled ───────────────────────────────────────
 //
-// Yes/no answer to "is this edge selection valid input for a Tier 1
-// modifier (chamfer / fillet / shell)?". Tier 1 means: planar-face
-// inputs only, no curve approximation, no concave or non-manifold
-// surfaces.
+// Whether <chamfer> and <fillet> can work on the selected edges: only on
+// edges between flat faces of a closed shape without an inside corner.
 //
 // Per-edge requirements:
 //   * Selected edge classification == Convex.
@@ -91,13 +89,13 @@ EdgeTopology build_edge_topology(const FlatMesh& mesh);
 //
 // Concave or non-manifold edges adjacent to a selected edge fail
 // the predicate outright.
-struct Tier1Result {
+struct BevelCheck {
     bool        ok = false;
     std::string reason;          // empty when ok; populated on failure
 };
 
 // `selected_edges` are indices into `topo.edges`.
-Tier1Result tier1_check(const FlatMesh& mesh,
+BevelCheck check_bevel(const FlatMesh& mesh,
                           const EdgeTopology& topo,
                           const std::vector<std::uint32_t>& selected_edges);
 

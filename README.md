@@ -10,16 +10,14 @@ specification and a C++ reference implementation.
 
 ## Status
 
-CADML is experimental software implementing the
-[CADML language specification](docs/spec/language.md). Releases are
-published on the [releases page](https://github.com/miosal/CADML/releases).
-The language is not stable, the specification may change without
-backward-compatibility guarantees, and the implementation has not been
-hardened against
-hostile input — it has not undergone a security audit and may
-contain memory-safety bugs or input-validation gaps when parsing or
-evaluating untrusted `.cadml` sources. Do not use it for anything
-you cannot afford to break or re-author.
+CADML is experimental. The current version of the language is 0.4;
+[`CHANGELOG.md`](CHANGELOG.md) says what each
+[release](https://github.com/miosal/CADML/releases) changed. The
+language may change without backward-compatibility guarantees. The
+implementation has not had a security audit and may contain memory-safety
+bugs, so run files from strangers where the process can be stopped and
+can do no harm. Do not use it for anything you cannot afford to break or
+re-author.
 
 ## Repository layout
 
@@ -64,10 +62,12 @@ Outputs are `build/wasm/cadml.js` and `cadml.wasm`.
 
 ## CLI tools
 
-`src/cli/` produces 13 binaries: `cadmlc`, `cadmlbuild`, `cadmlcheck`,
+`src/cli/` produces 14 binaries: `cadmlc`, `cadmlbuild`, `cadmlcheck`,
 `cadmlstl`, `cadml3mf`, `cadmlmass`, `cadmlbounds`, `cadmltopo`,
-`cadmldiff`, `cadmlmeasure`, `cadmlholes`, `cadmlwalls`, `cadmllsp`.
-Each accepts `-h` / `--help`.
+`cadmldiff`, `cadmlmeasure`, `cadmlholes`, `cadmlwalls`, `cadmlsection`,
+`cadmllsp`. Each accepts `--help`.
+[Check a part](docs/check-a-part.md) says which tool answers which
+question.
 
 ## Web app
 
@@ -77,11 +77,20 @@ project homepage and running the WASM build in-browser. See
 
 ## Documentation
 
-The normative specification is
-[`docs/spec/language.md`](docs/spec/language.md). Companion documents
-in `docs/` cover the expression mini-language, SVG path subset,
-coordinate system, flat IR, parser internals, evaluator semantics,
-exporters, Lua embedding, error model, and architecture.
+- [Writing CADML](docs/writing-cadml.md): one page with every element,
+  the rules that go wrong most often, and how to check a part. Start
+  here, and hand this page to an AI agent that writes CADML.
+- [Cookbook](docs/cookbook.md): worked patterns.
+- [Check a part](docs/check-a-part.md): which tool answers which
+  question.
+- [Specification](docs/spec/language.md), normative, with companion
+  pages for expressions, path data, and coordinates and units.
+- [Upgrading to 0.4](docs/upgrading-to-0.4.md) for files written for 0.3.
+- For work on the implementation:
+  [architecture](docs/architecture.md), [compiler](docs/compiler.md),
+  [evaluator](docs/evaluator.md), [exporters](docs/exporters.md),
+  [Lua embedding](docs/lua-embedding.md),
+  [error model](docs/error-model.md).
 
 ## License
 

@@ -7,7 +7,10 @@
 
 #include <array>
 #include <cstdint>
+#include <limits>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace cadml::engine {
@@ -15,11 +18,8 @@ namespace cadml::engine {
 // ── Mass properties (volume / surface / COM / inertia) ────────────────
 //
 // Computed from triangle data via the divergence theorem and the
-// Mirtich (1996) closed-form integration. No watertight check — the
-// numbers are only meaningful when the mesh actually closes. The
-// `is_watertight` heuristic flags grossly degenerate input but won't
-// catch e.g. a missing single triangle on a vast otherwise-closed
-// hull. Treat the heuristic as advisory, not certifying.
+// Mirtich (1996) closed-form integration. The numbers mean something only
+// when `is_watertight` is true.
 struct MassProperties {
     double volume_mm3        = 0;   // signed; sign reflects winding
     double surface_area_mm2  = 0;
@@ -43,13 +43,8 @@ struct MassProperties {
     double density_kg_per_m3 = 0;
     double mass_kg           = 0;
 
-    // Coarse heuristic: triangle_count > 0 and no degenerate
-    // (zero-area) triangles encountered. NAMED `is_watertight` for
-    // backward compatibility, but the value only confirms "no
-    // degenerate triangles" — NOT topological closure. For
-    // boundary-edge / closure analysis, use FlatTopologyAdjacency
-    // from `flat_topology_adjacency()`, whose `watertight` field IS
-    // the boundary-edge-count==0 check.
+    // The surface is closed and faces outwards: every edge joins two
+    // triangles and the volume is positive.
     bool is_watertight       = false;
     std::uint64_t degenerate_triangles = 0;
 };
@@ -115,7 +110,8 @@ BoundingShapes flat_bounds(const FlatMesh& mesh);
 // ── Per-element topology breakdown ───────────────────────────────────
 //
 // One entry per Document Node that contributed at least one triangle
-// to `mesh`. Triangles' `triangle_node` are the keys.
+// to `mesh`. Triangles' `triangle_node` are the keys. Every number is in
+// the document's units, the fields named `_mm` too.
 struct FlatTopology {
     std::uint64_t triangles    = 0;     // whole-mesh aggregates
     std::uint64_t vertices     = 0;
@@ -129,14 +125,9 @@ struct FlatTopology {
         std::string   tag;            // "extrude", "circle", ...
         std::string   name;           // <... name="X"> when set
         std::uint64_t triangles     = 0;
-        // Signed-tetrahedron volume contribution: positive for an
-        // element whose triangles were added (a normal solid),
-        // NEGATIVE for an element that contributed as a cutter inside
-        // <difference>. A consumer summing per-element volumes
-        // recovers the whole part's volume; CLI consumers should
-        // surface the sign so users don't mistake the cutter row for
-        // a negative-volume bug.
-        double        volume_mm3   = 0;
+        // Area of the faces this element left on the part. (There is
+        // no volume here: the faces of one element are not a closed
+        // surface, so they enclose none.)
         double        surface_area_mm2 = 0;
         std::array<double, 3> bbox_min{ 0, 0, 0 };
         std::array<double, 3> bbox_max{ 0, 0, 0 };
@@ -148,20 +139,25 @@ FlatTopology flat_topology(const FlatMesh& mesh, const Document& doc);
 
 // ── Topology adjacency / manifold check ──────────────────────────────
 //
-// Half-edge walk over the mesh: counts shells, classifies edges
-// (manifold / boundary / non-manifold), and from the largest shell
-// estimates the surface genus via the Euler characteristic χ = V-E+F
-// (g = (2 - χ) / 2 for closed orientable manifolds).
+// Vertices at the same position count as one, so a mesh that repeats a
+// vertex along a sharp edge is still closed.
 //
-// Watertight ⇔ every edge is shared by exactly two triangles AND no
-// boundary edges. Manifold ⇔ no non-manifold edges (an edge shared
-// by ≥3 triangles is non-manifold; boundary edges are not part of
-// the manifold check, only of watertightness).
+// Watertight ⇔ along every edge as many triangles run one way as the
+// other. Manifold ⇔ no edge is shared by three or more.
 struct TopologyAdjacency {
     bool          watertight       = false;
     bool          manifold         = false;
-    std::uint32_t shell_count      = 0;
-    std::uint64_t boundary_edges   = 0;
+    std::uint32_t shell_count      = 0;   // connected surfaces
+    // Separate pieces of material: the closed shells that enclose volume.
+    // A cavity is a shell too, but its volume is negative. Pieces that meet
+    // only along an edge are separate. Zero unless watertight.
+    std::uint32_t body_count       = 0;
+    // A place on the first sheet of no thickness, which a union leaves
+    // where two solids meet face to face and rounding keeps them apart.
+    std::optional<std::array<double, 3>> sheet_at;
+    double        volume           = 0;   // signed; negative = inside out
+    double        area             = 0;
+    std::uint64_t boundary_edges   = 0;   // edges that leave it open
     std::uint64_t non_manifold_edges = 0;
     double        min_edge_len_mm  = 0;
     double        max_edge_len_mm  = 0;
@@ -178,13 +174,11 @@ struct DiffEntry {
     bool   in_b = false;
     double volume_a   = 0;
     double volume_b   = 0;
-    double surface_a  = 0;
-    double surface_b  = 0;
-    std::uint64_t triangles_a = 0;
-    std::uint64_t triangles_b = 0;
-    // Sum of |center_a - center_b| component diffs — small means the
-    // part stayed put even if its volume changed.
-    double center_shift_mm = 0;
+    // The volume that is in one of the two and not in the other: zero
+    // only for the same solid in the same place. Measured when the part
+    // is in both and `comparable`: both are closed solids.
+    double differing_volume = 0;
+    bool   comparable = false;
 };
 
 struct DiffReport {
@@ -195,18 +189,30 @@ struct DiffReport {
 
 DiffReport flat_diff(const FlatEvalResult& a, const FlatEvalResult& b);
 
+// ── Surface distance ─────────────────────────────────────────────────
+//
+// The shortest distance between the surfaces of two meshes and the two
+// points it joins: zero where they touch or cross. Nothing when either
+// mesh is empty or they are further apart than `limit`.
+struct SurfaceDistance {
+    double distance = 0;
+    Vec3   a;
+    Vec3   b;
+};
+
+std::optional<SurfaceDistance> flat_min_distance(
+    const FlatMesh& a, const FlatMesh& b,
+    double limit = std::numeric_limits<double>::infinity());
+
 // ── Measurement probes (bbox + element-pair distances) ───────────────
 //
-// Element-keyed probes against a single part's FlatMesh. For
-// distance kinds we walk every vertex tagged with element_a against
-// every vertex tagged with element_b — O(|A|*|B|), brute force; fine
-// at cookbook scale, swap to a BVH if it ever becomes a bottleneck.
-//
-// Source attribution (element_a / element_b) comes from
-// `FlatMesh::triangle_node`. Run cadmltopo first to discover ids.
+// Element-keyed probes against a FlatMesh. An element is the set of
+// triangles that one source node produced (`FlatMesh::triangle_node`);
+// cadmltopo lists the ids. To measure between elements of different
+// parts, pass `merged_mesh` of those parts.
 enum class MeasureKind {
     Bbox,            // axis-aligned bbox of one element's triangles
-    DistanceMin,     // min vertex-to-vertex distance between two elements
+    DistanceMin,     // shortest distance between the two surfaces
     DistanceMean,    // arithmetic mean of all pairwise vertex distances
     DistanceMax,     // max vertex-to-vertex distance (diameter of pair)
 };
@@ -231,6 +237,9 @@ struct MeasureItem {
 
     // Distance outputs.
     double distance = 0;            // min/mean/max depending on kind
+    // DistanceMin: the two points that are that far apart.
+    std::array<double, 3> closest_a{ 0, 0, 0 };
+    std::array<double, 3> closest_b{ 0, 0, 0 };
     std::uint64_t pair_count = 0;   // |A| * |B| (DistanceMean / DistanceMax)
 };
 
@@ -241,107 +250,111 @@ struct [[nodiscard]] MeasureResult {
 MeasureResult flat_measure(const FlatMesh& mesh,
                             const std::vector<MeasureProbe>& probes);
 
-// ── Cylindrical-feature inventory (taps / drills BOM) ────────────────
+// Every part's triangles in one mesh, attribution kept.
+FlatMesh merged_mesh(const std::vector<FlatEvalResult::Part>& parts);
+
+// ── Hole inventory ───────────────────────────────────────────────────
 //
-// Walks the Document looking for `<circle>` primitives that get
-// extruded under a `<difference>` child position — that pattern is
-// the canonical "drill a hole" idiom in CADML. Each match becomes a
-// HoleEntry with the circle's diameter and the extrude's height
-// (the depth). For revolved bores (a `<circle>` inside an
-// `<intersect>` with an axis-aligned slab, or a `<difference>` with
-// a `<revolve>`) the heuristic is best-effort — see HoleEntry::role.
+// The round holes found in the finished parts: every cylindrical wall
+// that an extruded `<circle>` cut, wherever the cutter was written (in
+// the part, in a def, in a pattern), once per wall it left. A cutter that
+// crosses a cavity leaves two. Measured on the mesh along the axis, so
+// the depth is the material the hole goes through, not the length of the
+// cutter.
 //
-// Limits — this is a structural walk, not a Manifold extraction:
-//   * Diameters / depths come from the resolved param values; if a
-//     diameter expression couldn't be evaluated to a number, the
-//     entry is still emitted with `diameter_mm = 0` and a non-empty
-//     `error_hint`.
-//   * Holes lowered through `<for>` / `<pattern>` count as one
-//     entry per unrolled instance (compiler-expanded by the time
-//     the document reaches this pass).
+// Not found: holes drawn into a 2D profile, revolved bores, holes under a
+// non-uniform scale, and notches: walls that go less than half way round
+// the axis.
 struct HoleEntry {
-    std::uint32_t node_id = 0;        // the <circle> Node id
-    std::string   part_name;          // owning part (or "<def:...>")
-    std::string   role;               // "drilled" / "bore" / "clearance"
-    double        diameter_mm = 0;
-    double        depth_mm    = 0;    // 0 if no enclosing extrude
-    std::string   axis;               // e.g. "+z" / "x" / "y" — extrude direction
-    std::string   error_hint;         // populated when a number couldn't resolve
+    std::uint32_t node_id = 0;        // the cutting <extrude>
+    std::string   part_name;
+    double        diameter = 0;
+    double        depth    = 0;
+    // No floor: open at both ends. A blind hole has one floor.
+    bool          through  = false;
+    bool          closed   = false;   // a cavity: a floor at both ends
+    std::string   axis;               // "x" / "y" / "z", or a vector
+    // Where the axis meets the mouth; the upper floor if there is none.
+    std::array<double, 3> at{ 0, 0, 0 };
 };
 
 struct HoleReport {
-    std::vector<HoleEntry> entries;   // doc-order, then part-grouped
+    std::vector<HoleEntry> entries;   // by part, then by position
+    // Extruded `<circle>`s that cut something a cylinder does not fit, which
+    // is not listed.
+    std::size_t            unread = 0;
 };
 
-HoleReport flat_holes(const Document& doc);
+HoleReport flat_holes(const Document& doc, const FlatEvalResult& result);
+
+// ── Cross-section ────────────────────────────────────────────────────
+//
+// The outlines of a part where a plane cuts it. `plane` names the two
+// axes drawn, in order: "xy" cuts at z = `at`, "xz" at y, "yz" at x.
+// Outer outlines run anticlockwise and have a positive area; the outline
+// of a hole runs clockwise and has a negative one.
+struct SectionOutline {
+    std::vector<std::array<double, 2>> points;
+    double area = 0;
+    std::array<double, 2> min{ 0, 0 };
+    std::array<double, 2> max{ 0, 0 };
+};
+
+struct [[nodiscard]] SectionResult {
+    std::vector<SectionOutline> outlines;
+    std::string error;                // the part is not a closed solid
+    [[nodiscard]] bool ok() const { return error.empty(); }
+};
+
+SectionResult flat_section(const FlatMesh& mesh, std::string_view plane,
+                           double at);
 
 // ── Wall-thickness analysis ──────────────────────────────────────────
 //
-// For each vertex, cast a ray inward (along the negated per-vertex
-// normal) and find the distance to the nearest non-coincident
-// triangle hit. That distance is the local wall thickness — the
-// minimum across the surface flags risk areas for sheet metal,
-// castings, or 3D printing (where walls below ~0.8 mm tend to fail).
+// How far it is through the material, measured square to the surface:
+// from the middle of every triangle and from just inside each of its
+// corners a ray runs into the solid until it comes out again. The
+// smallest of those lengths is the thinnest wall that was sampled.
 //
-// Brute-force scan: O(verts × tris) per part. Adequate for parts up
-// to a few thousand triangles; a BVH-accelerated variant is the
-// natural follow-up if it ever becomes a hot path.
+// A wall is missed when no ray starts on the part of it that is thin: two
+// large flat faces that pass close to each other only over a small patch
+// away from their corners and middles. Where two faces meet at a sharp
+// angle the thickness goes to zero at the edge, and the samples nearest
+// the edge report small values that are true and of no interest.
 //
-// Vertices whose ray exits the body without re-hitting it (e.g. on a
-// concave outer corner) get reported with `samples_with_no_hit > 0`
-// and are excluded from the percentile statistics.
-//
-// **Sharp-corner caveat**: at a sharp convex corner (cube corner
-// vertex) the averaged vertex normal points diagonally and the
-// inward ray traverses the body diagonal — for a 10 mm cube the
-// corner-vertex samples report ~17.3 mm instead of the true 10 mm
-// minimum wall thickness. The implementation skips vertices whose
-// pre-normalised normal magnitude is below a threshold (catches
-// vertices where the contributing triangle normals canceled), but
-// the cube-corner case still slips through. Treat min_mm / p1_mm /
-// p10_mm as advisory for parts with many sharp external corners;
-// the percentile statistics are biased upward by corner inflation.
-// A per-triangle-centroid sampling mode is on the 0.2 roadmap.
+// Every ray is tested against every triangle.
 struct WallThicknessOptions {
-    // Coincident-triangle hits closer than this value are treated as
-    // the originating triangle and ignored — keeps a vertex from
-    // "hitting itself". The field is named `_mm` for the common
-    // case, but the value is compared against the engine's raw
-    // DOC-UNIT coordinates — callers that drive analysis on a file
-    // declared `units in` should pre-scale by units_to_mm_scale
-    // (the cadmlwalls CLI does this).
+    // Hits nearer than this are faces that touch the one the ray starts
+    // on, not a wall. In the units of the mesh.
     double min_thickness_mm = 1e-4;
 
-    // Cap how many vertex samples we scan. 0 = scan every vertex.
-    // Useful for VERY large meshes where the brute-force scan would
-    // be excessive — sample 1024 random vertices instead and infer.
+    // At most this many rays, spread evenly over the triangles. 0: all
+    // four of every triangle.
     std::uint32_t max_samples = 0;
 
-    // When > 0, fill WallThicknessReport::hotspots with the N
-    // thinnest sample locations (xyz + thickness + owning node).
-    // Lets callers flag specific positions to thicken.
+    // Fill WallThicknessReport::hotspots with this many of the thinnest
+    // samples.
     std::uint32_t hotspot_count = 0;
 };
 
 struct WallThicknessSample {
-    std::array<double, 3> xyz{0,0,0};
+    std::array<double, 3> xyz{0,0,0};       // where the ray starts
     double                thickness_mm = 0;
     std::uint32_t         node_id      = 0;   // owning element (NO_NODE if unknown)
 };
 
 struct WallThicknessReport {
-    std::uint64_t samples            = 0;   // vertices actually scanned
+    std::uint64_t samples            = 0;   // rays cast
     std::uint64_t samples_with_hit   = 0;
-    std::uint64_t samples_with_no_hit = 0;  // ray escaped the body
+    std::uint64_t samples_with_no_hit = 0;  // open, or next to a sharp edge
     double min_mm   = 0;
-    double p1_mm    = 0;     // 1st percentile (thinnest 1 % of walls)
+    double p1_mm    = 0;     // 1st percentile (thinnest 1 % of samples)
     double p10_mm   = 0;
     double median_mm = 0;
     double mean_mm  = 0;
     double max_mm   = 0;
 
-    // Thinnest N samples, sorted ascending. Populated when
-    // WallThicknessOptions::hotspot_count > 0. Empty otherwise.
+    // The thinnest samples, thinnest first.
     std::vector<WallThicknessSample> hotspots;
 };
 

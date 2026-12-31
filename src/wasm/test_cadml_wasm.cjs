@@ -123,9 +123,65 @@ createCadml().then((M) => {
         sceneSrc.ok && sceneSrc.parts.length === 1 && sceneSrc.parts[0].name === 'plate' &&
         sceneSrc.parts[0].texture === null);
 
+  // From 0.4 a scene is in millimetres, like the STL exports: a 1 cm
+  // cube is 10 wide and a 2 cm tile is 20.
+  const cm = M.sceneFromProject(
+    [ { path: 'main.cadml',
+        contents: 'version 0.4\nunits cm\n' +
+          '<part name="cube" texture="tex.png" texture-scale="2">' +
+          '<extrude height="1"><rect width="1" height="1"/></extrude></part>' },
+      { path: 'tex.png', contents: CHECKER_PNG } ],
+    'main.cadml');
+  check('0.4 scene ok', cm.ok && cm.parts.length === 1, cm.errors || '');
+  if (cm.ok && cm.parts.length === 1) {
+    const stl = cm.parts[0].stl;
+    const dv = new DataView(stl.buffer, stl.byteOffset, stl.byteLength);
+    let widest = 0;
+    for (let t = 0; t < dv.getUint32(80, true); t++) {
+      for (let v = 0; v < 3; v++) {
+        widest = Math.max(widest, dv.getFloat32(84 + 50 * t + 12 + 12 * v, true));
+      }
+    }
+    check('0.4 scene STL is in millimetres', widest === 10, 'x up to ' + widest);
+    check('0.4 scene texture scale is in millimetres',
+          cm.parts[0].texture.scale === 20, 'scale ' + cm.parts[0].texture.scale);
+  }
+
+  // Arguments of the wrong kind fail the way the binding fails, with a
+  // message, and do not throw.
+  const notFiles = M.sceneFromProject(42, 'main.cadml');
+  check('scene of a non-array: ok=false with a message',
+        notFiles.ok === false && notFiles.parts.length === 0 &&
+        /array/.test(notFiles.errors), notFiles.errors);
+  check('compile of a non-array: ok=false',
+        M.compileProject(42, 'main.cadml').ok === false);
+  check('export of a non-array: null',
+        M.exportStlFromProject(42, 'main.cadml') === null);
+
+  for (const wrong of [undefined, null, 7, {}]) {
+    const what = JSON.stringify(wrong) || 'undefined';
+    const c = M.compileSource(wrong);
+    check(`compile of ${what}: ok=false with a message`,
+          c.ok === false && /`source` must be a string/.test(c.errors), c.errors);
+    check(`export of ${what}: null`, M.exportStlFromSource(wrong) === null &&
+          M.export3mfFromSource(wrong) === null);
+    check(`scene of ${what}: ok=false`, M.sceneFromSource(wrong).ok === false);
+  }
+  const project = [ { path: 'main.cadml', contents: PLATE } ];
+  const noEntry = M.compileProject(project);
+  check('a project without an entry: ok=false with a message',
+        noEntry.ok === false && /`entry` must be a string/.test(noEntry.errors),
+        noEntry.errors);
+  check('export and scene without an entry',
+        M.exportStlFromProject(project) === null &&
+        M.sceneFromProject(project).ok === false);
+
   // 6. Error path surfaces cleanly (no crash). Missing `version` is a
   //    real parse error (unlike an unknown element, which defers to an
   //    instance — matching native cadmlc, which also accepts that).
+  const noText = M.compileProject([ { path: 'main.cadml', content: PLATE } ], 'main.cadml');
+  check('a file without `contents` is an error',
+        noText.ok === false && noText.errors.includes('contents'), noText.errors);
   const bad = M.compileSource('<part name="x"><circle r="5"/></part>');
   check('bad input reported, not crashed', !bad.ok && bad.errors.length > 0,
         (bad.errors.split('\n')[0] || '(no message)'));

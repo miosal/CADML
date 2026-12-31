@@ -4,6 +4,7 @@
 #include "flat_mesh_cache_internal.hpp"
 
 #include <cadml/engine/flat_evaluator.hpp>
+#include <cadml/serializer.hpp>
 
 #include <cstdio>
 #include <map>
@@ -52,6 +53,7 @@ std::string make_key(const std::string& def_name,
 
 struct FlatMeshCache::Impl {
     std::unordered_map<std::string, FlatMesh> entries;
+    std::size_t document = 0;   // hash of the text of the document
     std::size_t hit_count = 0;
     std::size_t miss_count = 0;
 };
@@ -70,6 +72,12 @@ std::size_t FlatMeshCache::hits()   const { return impl_->hit_count;     }
 std::size_t FlatMeshCache::misses() const { return impl_->miss_count;    }
 
 // ─── Internal access (used by eval_instance) ────────────────────────
+
+void FlatMeshCacheAccess::begin(FlatMeshCache& cache, const Document& doc) {
+    const std::size_t document = std::hash<std::string>{}(serialize(doc));
+    if (document != cache.impl_->document) cache.reset();
+    cache.impl_->document = document;
+}
 
 const FlatMesh* FlatMeshCacheAccess::lookup(
     FlatMeshCache& cache,

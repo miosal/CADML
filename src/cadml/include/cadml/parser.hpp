@@ -84,15 +84,28 @@ struct [[nodiscard]] BodyResult {
     std::vector<ParseError> errors;
     std::vector<ParseError> warnings;
 
+    // True if the body was read as compiler output: `src` attributes and
+    // the `<sources>` table were believed.
+    bool compiled = false;
+
     [[nodiscard]] bool ok() const { return errors.empty(); }
 };
 
-// `spec` selects the reserved built-in set the body is validated
-// against (§15.2 version pinning) — parse() passes the document's
-// declared version; the default is the latest spec, for tooling that
-// parses bare bodies without frontmatter context.
+// What the frontmatter tells the body parser.
+struct BodyContext {
+    // The declared spec version. It selects the reserved built-in set
+    // (§15.2) and whether the stricter checks of 0.4 are errors or
+    // warnings. The default is the latest, for bare bodies.
+    SpecVersion spec = kSpecLatest;
+    // The frontmatter says `compiled`. A body before 0.4 also counts as
+    // compiled when it has a `<sources>` table, which is how 0.3 marked it.
+    bool compiled = false;
+    // Names of the frontmatter params, for messages about expressions.
+    std::vector<std::string> params;
+};
+
 [[nodiscard]] BodyResult parse_body(std::string_view body, SourceFileId file_id = 0,
                       std::uint32_t body_line_offset = 1,
-                      SpecVersion spec = kSpecLatest);
+                      const BodyContext& context = {});
 
 }  // namespace cadml

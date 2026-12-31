@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 miosal@cadml.org
 
-#include <cadml/parser.hpp>
-#include <cadml/types.hpp>
+#include "cli_common.hpp"
 
-#include "cli_panic.hpp"
+#include <cadml/compile/bundler.hpp>
+#include <cadml/constants.hpp>
+#include <cadml/engine/flat_evaluator.hpp>
+#include <cadml/text.hpp>
+#include <cadml/types.hpp>
 
 #include <rapidjson/document.h>
 #include <rapidjson/stringbuffer.h>
@@ -15,6 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
 #include <iostream>
 #include <limits>
 #include <string>
@@ -80,7 +84,7 @@ constexpr SpecEntry kElements[] = {
 };
 
 constexpr SpecEntry kFrontmatter[] = {
-    {"version", "CADML setting", "Spec version: 0.1, 0.2 or 0.3 (patch forms like 0.3.0 accepted).", "version 0.3"},
+    {"version", "CADML setting", "Spec version: 0.1 to 0.4 (patch forms like 0.4.0 accepted).", "version 0.4"},
     {"units", "CADML setting", "Document units: mm, cm, m, in, or ft.", "units mm"},
     {"description", "CADML setting", "Quoted human-readable document description.", "description \"$1\""},
     {"tags", "CADML setting", "Quoted space-separated searchable tags.", "tags \"$1\""},
@@ -122,7 +126,7 @@ constexpr SpecEntry kAttributes[] = {
     {"normal", "CADML attribute", "Port or sketch normal vector expression.", "normal=\"$1\""},
     {"up", "CADML attribute", "Port up vector expression.", "up=\"$1\""},
     // <extrude scale|draft|direction> are reserved attribute names
-    // that the 0.1 bundler rejects with a schema error (see
+    // that the compiler rejects with a schema error (see
     // docs/spec/language.md §5.3 — Reserved attributes). Don't surface
     // them as completions; the user would accept the completion and
     // then hit a compile failure with no editor-side hint.
@@ -227,7 +231,8 @@ private:
             start = end + 2;
         }
 
-        if (content_length == 0) {
+        // A message holds one document, escaped at worst.
+        if (content_length == 0 || content_length > 2 * cadml::kMaxSourceBytes) {
             return false;
         }
         payload.resize(content_length);
@@ -252,11 +257,8 @@ private:
 
     static rj::Value copy_id(const rj::Document& msg, rj::Document::AllocatorType& alloc) {
         rj::Value id;
-        if (msg.HasMember("id")) {
-            id.CopyFrom(msg["id"], alloc);
-        } else {
-            id.SetNull();
-        }
+        // Anything else may be nested deeper than a copy can follow.
+        if (has_id(msg)) id.CopyFrom(msg["id"], alloc);
         return id;
     }
 
@@ -306,7 +308,8 @@ private:
 
     void handle(std::string_view payload) {
         rj::Document msg;
-        msg.Parse(payload.data(), payload.size());
+        // Iterative: nesting in a message must not use the stack.
+        msg.Parse<rj::kParseIterativeFlag>(payload.data(), payload.size());
         if (msg.HasParseError() || !msg.IsObject() || !msg.HasMember("method")
             || !msg["method"].IsString()) {
             return;
@@ -385,8 +388,8 @@ private:
             return;
         }
         const std::string uri = (*td)["uri"].GetString();
-        documents_[uri].text = (*td)["text"].GetString();
-        publish_diagnostics(uri);
+        documents_[uri].text = text_of((*td)["text"]);
+        publish_diagnostics(uri, true);
     }
 
     void handle_did_change(const rj::Document& msg) {
@@ -408,8 +411,8 @@ private:
             return;
         }
         const std::string uri = (*td)["uri"].GetString();
-        documents_[uri].text = last["text"].GetString();
-        publish_diagnostics(uri);
+        documents_[uri].text = text_of(last["text"]);
+        publish_diagnostics(uri, false);
     }
 
     void handle_did_save(const rj::Document& msg) {
@@ -420,9 +423,9 @@ private:
         const std::string uri = (*td)["uri"].GetString();
         if (msg.HasMember("params") && msg["params"].IsObject()
             && msg["params"].HasMember("text") && msg["params"]["text"].IsString()) {
-            documents_[uri].text = msg["params"]["text"].GetString();
+            documents_[uri].text = text_of(msg["params"]["text"]);
         }
-        publish_diagnostics(uri);
+        publish_diagnostics(uri, true);
     }
 
     static const rj::Value* text_document_param(const rj::Document& msg, const char* name) {
@@ -433,13 +436,45 @@ private:
         return &msg["params"][name];
     }
 
-    void publish_diagnostics(const std::string& uri) {
+    // The whole string: a document may hold a NUL.
+    static std::string text_of(const rj::Value& v) {
+        return std::string(v.GetString(), v.GetStringLength());
+    }
+
+    // The folder of a file: URI, where its imports are looked for. Empty
+    // for any other kind of URI, and then imports cannot be resolved.
+    static std::filesystem::path folder_of(std::string_view uri) {
+        constexpr std::string_view scheme = "file://";
+        if (uri.substr(0, scheme.size()) != scheme) return {};
+        std::string path;
+        for (std::size_t i = scheme.size(); i < uri.size(); ++i) {
+            auto hex = [&](std::size_t at) {
+                const char c = at < uri.size() ? uri[at] : '\0';
+                return std::isxdigit(static_cast<unsigned char>(c))
+                    ? (std::isdigit(static_cast<unsigned char>(c))
+                           ? c - '0' : (c | 0x20) - 'a' + 10)
+                    : -1;
+            };
+            if (uri[i] == '%' && hex(i + 1) >= 0 && hex(i + 2) >= 0) {
+                path.push_back(static_cast<char>(hex(i + 1) * 16 + hex(i + 2)));
+                i += 2;
+            } else {
+                path.push_back(uri[i]);
+            }
+        }
+        // file:///C:/part.cadml
+        if (path.size() > 2 && path[0] == '/' && path[2] == ':') path.erase(0, 1);
+        return std::filesystem::path(path).parent_path();
+    }
+
+    // What the compiler reports is published on every change. Building the
+    // parts can take seconds, so what the engine reports is published when
+    // the document is opened or saved.
+    void publish_diagnostics(const std::string& uri, bool build) {
         const auto it = documents_.find(uri);
         if (it == documents_.end()) {
             return;
         }
-
-        const auto parsed = cadml::parse(it->second.text, 0);
 
         rj::Document params;
         params.SetObject();
@@ -447,24 +482,72 @@ private:
         params.AddMember("uri", rj::Value(uri.c_str(), alloc).Move(), alloc);
 
         rj::Value diagnostics(rj::kArrayType);
-        for (const auto& error : parsed.errors) {
-            diagnostics.PushBack(make_diagnostic(error, 1, alloc), alloc);
+        std::size_t left_out = 0;
+        // A diagnostic in an imported file is shown on the first line,
+        // with the place it came from.
+        auto add = [&](int severity, std::string_view category,
+                       const std::string& message, cadml::SourceRange at,
+                       const cadml::Document& doc) {
+            if (diagnostics.Size() >= cadml::kMaxDiagnostics) {
+                ++left_out;
+                return;
+            }
+            // Some messages begin with their category.
+            std::string text = std::string(category) + ": ";
+            if (message.starts_with(text)) text.clear();
+            text += message;
+            if (at.valid() && at.file != 0) {
+                const std::string file = at.file < doc.source_files.size()
+                    ? doc.source_files[at.file].path : "an imported file";
+                text = "in " + file + ":" + std::to_string(at.line) + ":" +
+                       std::to_string(at.column) + ": " + text;
+                at = {};
+            }
+            diagnostics.PushBack(make_diagnostic(text, at, severity, alloc),
+                                 alloc);
+        };
+
+        try {
+            const auto compiled = cadml::compile::compile_string(
+                it->second.text, folder_of(uri));
+            const auto& doc = compiled.document;
+            for (const auto& e : compiled.errors) {
+                add(1, cadml::cli::category_name(e.category), e.message, e.source, doc);
+            }
+            for (const auto& w : compiled.warnings) {
+                add(2, cadml::cli::category_name(w.category), w.message, w.source, doc);
+            }
+            if (build && compiled.ok()) {
+                const auto built = cadml::engine::evaluate_flat(doc);
+                for (const auto& e : built.errors) {
+                    add(1, "engine", e.message, e.source, doc);
+                }
+                for (const auto& w : built.warnings) {
+                    add(2, "engine", w.message, w.source, doc);
+                }
+            }
+        } catch (const std::exception& e) {
+            add(1, "internal", e.what(), {}, {});
         }
-        for (const auto& warning : parsed.warnings) {
-            diagnostics.PushBack(make_diagnostic(warning, 2, alloc), alloc);
+        if (left_out > 0) {
+            diagnostics.PushBack(
+                make_diagnostic("and " + std::to_string(left_out) + " more",
+                                {}, 3, alloc),
+                alloc);
         }
 
         params.AddMember("diagnostics", diagnostics, alloc);
         send_notification("textDocument/publishDiagnostics", params);
     }
 
-    static rj::Value make_diagnostic(const cadml::ParseError& error, int severity,
+    static rj::Value make_diagnostic(const std::string& message,
+                                     cadml::SourceRange source, int severity,
                                      rj::Document::AllocatorType& alloc) {
         rj::Value diagnostic(rj::kObjectType);
         rj::Value range(rj::kObjectType);
-        const auto line = error.source.line > 0 ? error.source.line - 1 : 0;
-        const auto col = error.source.column > 0 ? error.source.column - 1 : 0;
-        const auto len = error.source.length > 0 ? error.source.length : 1;
+        const auto line = source.line > 0 ? source.line - 1 : 0;
+        const auto col = source.column > 0 ? source.column - 1 : 0;
+        const auto len = source.length > 0 ? source.length : 1;
 
         rj::Value start(rj::kObjectType);
         start.AddMember("line", line, alloc);
@@ -478,21 +561,8 @@ private:
         diagnostic.AddMember("range", range, alloc);
         diagnostic.AddMember("severity", severity, alloc);
         diagnostic.AddMember("source", "cadml", alloc);
-        add_string(diagnostic, "message",
-                   std::string(category_name(error.category)) + ": " + error.message,
-                   alloc);
+        add_string(diagnostic, "message", cadml::printable(message), alloc);
         return diagnostic;
-    }
-
-    static const char* category_name(cadml::ParseError::Category category) {
-        switch (category) {
-            case cadml::ParseError::Parse: return "parse";
-            case cadml::ParseError::Schema: return "schema";
-            case cadml::ParseError::Vocabulary: return "vocabulary";
-            case cadml::ParseError::Expression: return "expression";
-            case cadml::ParseError::Validation: return "validation";
-        }
-        return "cadml";
     }
 
     void handle_completion(const rj::Document& msg) {
@@ -671,7 +741,20 @@ private:
 
 }  // namespace
 
-int main() {
-    ::cadml::cli::install_panic_handler();
-    return Server().run();
+int main(int argc, char** argv) {
+    // Editors pass arguments of their own, such as --stdio.
+    if (argc > 1 && (std::string_view(argv[1]) == "--help" ||
+                     std::string_view(argv[1]) == "-h")) {
+        std::cout << "cadmllsp - the CADML language server; an editor starts"
+                     " it and talks to it over stdin and stdout\n";
+        return 0;
+    }
+    try {
+        return Server().run();
+    } catch (const std::exception& e) {
+        std::cerr << "error: " << e.what() << "\n";
+    } catch (...) {
+        std::cerr << "error: unrecognised exception\n";
+    }
+    return 1;
 }

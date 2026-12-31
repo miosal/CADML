@@ -1,110 +1,114 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 miosal@cadml.org
 
-#include <cadml/compile/bundler.hpp>
 #include <cadml/engine/flat_analysis.hpp>
-#include <cadml/engine/flat_evaluator.hpp>
-#include <cadml/types.hpp>
 
-#include "cli_panic.hpp"
+#include "cli_common.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
-#include <filesystem>
-#include <iostream>
-#include <string>
-#include <string_view>
 
-namespace fs = std::filesystem;
+namespace cli = cadml::cli;
 
-int main(int argc, char** argv) {
-    ::cadml::cli::install_panic_handler();
-    fs::path entry;
+namespace {
+
+const char* const kUsage =
+    "cadmlwalls - wall thickness of each part\n"
+    "\n"
+    "Measures through the material, square to the surface, from the middle\n"
+    "and the corners of every triangle. `min` is the thinnest wall sampled\n"
+    "and `at` is where. Next to a sharp edge the thickness goes to zero,\n"
+    "so read `min` together with `at`.\n"
+    "\n"
+    "Usage: cadmlwalls <entry.cadml> [options]\n"
+    "\n"
+    "  -p, --part NAME     Only this part\n"
+    "  --max-samples N     Cast at most N rays per part (default: as many\n"
+    "                      as take a few seconds; 0: all)\n";
+
+// Every ray is tested against every triangle; this many tests take
+// about ten seconds.
+constexpr double kRayTests = 1e9;
+
+int tool(cli::Args& args) {
+    std::filesystem::path entry;
     std::string only_part;
-    int max_samples = 0;
-
-    for (int i = 1; i < argc; ++i) {
-        std::string_view arg = argv[i];
-        if (arg == "-h" || arg == "--help") {
-            std::cout <<
-                "cadmlwalls - per-part wall-thickness analysis\n"
-                "Usage: cadmlwalls <entry.cadml> [-p NAME] [--max-samples N]\n";
-            return 0;
+    double max_samples = -1;
+    cadml::compile::CompileOptions opts;
+    while (args.next()) {
+        if (args.is("-p", "--part")) only_part = args.value();
+        else if (args.is("--max-samples")) {
+            max_samples = args.number();
+            if (max_samples < 0 || max_samples > 4e9 ||
+                max_samples != std::floor(max_samples)) {
+                throw cli::UsageError{ "--max-samples needs a whole number" };
+            }
         }
-        if (arg == "-p" || arg == "--part") {
-            if (i + 1 >= argc) { std::cerr << "error: --part requires arg\n"; return 2; }
-            only_part = argv[++i]; continue;
-        }
-        if (arg == "--max-samples") {
-            if (i + 1 >= argc) { std::cerr << "error: --max-samples requires arg\n"; return 2; }
-            try { max_samples = std::stoi(argv[++i]); }
-            catch (...) { std::cerr << "error: --max-samples needs an int\n"; return 2; }
-            continue;
-        }
-        if (!arg.empty() && arg[0] == '-') {
-            std::cerr << "error: unknown option `" << arg << "`\n"; return 2;
-        }
-        if (entry.empty()) { entry = std::string(arg); continue; }
-        std::cerr << "error: unexpected positional `" << arg << "`\n"; return 2;
-    }
-    if (entry.empty()) {
-        std::cerr << "Usage: cadmlwalls <entry.cadml>\n"; return 2;
+        else if (!args.shared_option(opts)) args.positional(entry);
     }
 
-    auto cr = cadml::compile::compile_file(entry);
-    for (const auto& w : cr.warnings) std::fprintf(stderr, "warning: %s\n", w.message.c_str());
-    for (const auto& e : cr.errors)   std::fprintf(stderr, "error: %s\n",   e.message.c_str());
-    if (!cr.ok()) return 1;
-    auto er = cadml::engine::evaluate_flat(cr.document);
-    for (const auto& e : er.errors) std::fprintf(stderr, "error: %s\n", e.message.c_str());
-    if (!er.ok()) return 1;
-    if (er.parts.empty()) { std::fprintf(stderr, "error: no parts\n"); return 1; }
+    cli::Design design;
+    if (!cli::load(entry, opts, design)) return cli::kExitDesign;
 
-    cadml::engine::WallThicknessOptions opts;
-    opts.max_samples = static_cast<std::uint32_t>(std::max(0, max_samples));
+    cadml::engine::WallThicknessOptions wall;
+    wall.hotspot_count = 1;
+    const std::string& u = design.units;
+    // A tenth of a micrometre, whatever the document's units.
+    wall.min_thickness_mm = 1e-4 / cadml::units_to_mm_scale(u).value_or(1.0);
 
-    const std::string u = cr.document.meta.units.empty()
-        ? std::string{ "mm" } : cr.document.meta.units;
-    // The threshold field is compared against raw DOC-UNIT mesh coords
-    // (see flat_analysis.hpp). Rescale so the *intent* — "0.1 µm of
-    // coincident-triangle tolerance" — stays unit-invariant.
-    if (auto s = cadml::units_to_mm_scale(u); s && *s > 0.0) {
-        opts.min_thickness_mm = 1e-4 / *s;
-    }
-    const std::string lab_min   = "min ("   + u + ")";
-    const std::string lab_p1    = "p1 ("    + u + ")";
-    const std::string lab_p10   = "p10 ("   + u + ")";
-
-    // Caveat: per the WallThicknessOptions header, samples at sharp
-    // convex corners traverse the body diagonal and inflate the
-    // percentile statistics upward. Surface that here so a user
-    // reading a 17.3 mm wall thickness on a 10 mm cube doesn't
-    // assume a thicker wall than they actually have.
-    std::printf("# Caveat: vertex-normal ray sampling inflates the\n");
-    std::printf("# reported thickness at sharp convex corners (a\n");
-    std::printf("# cube's corner samples report ~sqrt(3) * side rather\n");
-    std::printf("# than the true minimum). Treat min / p1 / p10 as\n");
-    std::printf("# advisory for parts with sharp external corners.\n");
     std::printf("%-30s  %8s  %10s  %10s  %10s  %10s  %10s  %s\n",
-                "part", "samples", lab_min.c_str(), lab_p1.c_str(),
-                lab_p10.c_str(), "median", "mean", "no-hit %");
-    bool any = false;
-    for (const auto& p : er.parts) {
-        if (!only_part.empty() && only_part != p.name) continue;
-        any = true;
-        auto r = cadml::engine::flat_wall_thickness(p.mesh, opts);
-        const double escape_pct = (r.samples > 0)
-            ? 100.0 * static_cast<double>(r.samples_with_no_hit)
-                    / static_cast<double>(r.samples)
-            : 0.0;
-        std::printf("%-30s  %8llu  %10.3f  %10.3f  %10.3f  %10.3f  %10.3f  %6.1f%%\n",
-                    p.name.c_str(),
+                "part", "samples", ("min (" + u + ")").c_str(),
+                ("p1 (" + u + ")").c_str(), ("p10 (" + u + ")").c_str(),
+                "median", "mean", "min at");
+    for (const auto* part : design.parts(only_part)) {
+        const auto& p = *part;
+        const double triangles = static_cast<double>(p.mesh.triangle_count());
+        const double all = 4 * triangles;
+        const double fit = std::floor(kRayTests / std::max(triangles, 1.0));
+        const double limit = max_samples >= 0 ? max_samples
+                           : all > fit       ? fit : 0;
+        wall.max_samples = static_cast<std::uint32_t>(limit);
+        const auto r = cadml::engine::flat_wall_thickness(p.mesh, wall);
+        std::string at = "-";
+        if (!r.hotspots.empty()) {
+            const auto& xyz = r.hotspots[0].xyz;
+            at = design.length(xyz[0]) + ", " + design.length(xyz[1]) + ", " +
+                 design.length(xyz[2]);
+        }
+        std::printf("%-30s  %8llu  %10s  %10s  %10s  %10s  %10s  %s\n",
+                    cli::printable(p.name).c_str(),
                     static_cast<unsigned long long>(r.samples),
-                    r.min_mm, r.p1_mm, r.p10_mm, r.median_mm,
-                    r.mean_mm, escape_pct);
+                    design.length(r.min_mm).c_str(),
+                    design.length(r.p1_mm).c_str(),
+                    design.length(r.p10_mm).c_str(),
+                    design.length(r.median_mm).c_str(),
+                    design.length(r.mean_mm).c_str(),
+                    at.c_str());
+        if (limit > 0 && limit < all) {
+            cli::report("warning", "",
+                        "part `" + p.name + "`: " +
+                        std::to_string(r.samples) + " of " +
+                        std::to_string(static_cast<unsigned long long>(all)) +
+                        " places were sampled, so a thin wall can have"
+                        " been missed; --max-samples 0 samples all");
+        }
+        if (r.samples_with_no_hit > 0) {
+            const bool closed =
+                cadml::engine::flat_topology_adjacency(p.mesh).watertight;
+            cli::report(closed ? "note" : "warning", "",
+                        "part `" + p.name + "`: " +
+                        std::to_string(r.samples_with_no_hit) + " of the"
+                        " samples " +
+                        (closed ? "lie on an edge too sharp to measure and"
+                                  " are left out"
+                                : "found no far side, because the part is"
+                                  " not closed"));
+        }
     }
-    if (!only_part.empty() && !any) {
-        std::fprintf(stderr, "error: no part named '%s'\n", only_part.c_str());
-        return 1;
-    }
-    return 0;
+    return cli::kExitOk;
 }
+
+}  // namespace
+
+int main(int argc, char** argv) { return cli::run(argc, argv, kUsage, tool); }
